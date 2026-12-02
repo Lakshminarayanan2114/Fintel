@@ -1,0 +1,21 @@
+name: FinTel V5 static and unit checks
+on:
+  push:
+    branches: [fintel-v5]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest python-dotenv
+      - run: python -m compileall -q fintel_v5 tests_v5
+      - run: python -m pytest -q tests_v5
+      - run: for f in scripts/*-v5.sh; do bash -n "$f"; done
+      - run: docker compose --env-file .env.v5.example -f compose.v5.yml config --quiet
