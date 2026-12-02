@@ -36,6 +36,10 @@ def dates(df,*names):
 def bounds(start,end):
     return datetime.combine(start,time.min,IST),datetime.combine(end+timedelta(days=1),time.min,IST)
 
+def plot_time(t):
+    # Plotly receives IST wall-clock labels only after explicit conversion; avoid browser timezone shifting.
+    return pd.Timestamp(t).tz_convert('Asia/Kolkata').tz_localize(None)
+
 def timeline(symbol,start,end,asof):
     lo,hi=bounds(start,end)
     prices=dates(query("""SELECT event_time,price,source,resolution,fetched_at FROM market_prices
@@ -60,7 +64,7 @@ def timeline(symbol,start,end,asof):
                 xs.append(t);ys.append(None)
             xs.append(t);ys.append(p);previous=t
         if xs:
-            fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',marker={'size':2},line={'color':color,'width':2},name=label,connectgaps=False,hovertemplate='%{x|%d %b %H:%M IST}<br>₹%{y:,.2f}<extra>'+label+'</extra>'),row=1,col=1)
+            fig.add_trace(go.Scatter(x=[plot_time(t) for t in xs],y=ys,mode='lines+markers',marker={'size':2},line={'color':color,'width':2},name=label,connectgaps=False,hovertemplate='%{x|%d %b %H:%M IST}<br>₹%{y:,.2f}<extra>'+label+'</extra>'),row=1,col=1)
     colors={'positive':'#15803d','neutral':'#c08425','negative':'#b91c1c'}
     unmatched=0
     for label,color in colors.items():
@@ -76,12 +80,12 @@ def timeline(symbol,start,end,asof):
             else:
                 unaligned_x.append(t);unaligned_hover.append(hover+['No corresponding market observation']);unmatched+=1
         common='%{customdata[0]}<br>%{customdata[1]}<br>Published %{x|%d %b %H:%M IST}<br>Sentiment score %{customdata[2]} · confidence %{customdata[3]}<br>Available %{customdata[4]}<br>%{customdata[5]}<br>%{customdata[6]}<extra></extra>'
-        fig.add_trace(go.Scatter(x=aligned_x,y=aligned_y,customdata=aligned_hover,mode='markers',name=label.title()+' news',legendgroup=label,marker={'size':10,'color':color,'symbol':'diamond','line':{'color':'white','width':1}},hovertemplate=common),row=1,col=1)
-        fig.add_trace(go.Scatter(x=unaligned_x,y=[label.title()]*len(unaligned_x),customdata=unaligned_hover,mode='markers',name=label.title()+' news (unmatched)',legendgroup=label,showlegend=False,marker={'size':8,'color':color},hovertemplate=common),row=2,col=1)
+        fig.add_trace(go.Scatter(x=[plot_time(t) for t in aligned_x],y=aligned_y,customdata=aligned_hover,mode='markers',name=label.title()+' news',legendgroup=label,marker={'size':10,'color':color,'symbol':'diamond','line':{'color':'white','width':1}},hovertemplate=common),row=1,col=1)
+        fig.add_trace(go.Scatter(x=[plot_time(t) for t in unaligned_x],y=[label.title()]*len(unaligned_x),customdata=unaligned_hover,mode='markers',name=label.title()+' news (unmatched)',legendgroup=label,showlegend=False,marker={'size':8,'color':color},hovertemplate=common),row=2,col=1)
     if active and start<=asof.date()<=end:
         opening=datetime.combine(asof.date(),time(9,15),IST)
-        fig.add_vrect(x0=opening.isoformat(),x1=asof.isoformat(),fillcolor='#16a34a',opacity=0.05,line_width=0,row=1,col=1)
-        fig.add_vline(x=opening.isoformat(),line_dash='dash',line_color='#15803d',row='all',col=1)
+        fig.add_vrect(x0=plot_time(opening).isoformat(),x1=plot_time(asof).isoformat(),fillcolor='#16a34a',opacity=0.05,line_width=0,row=1,col=1)
+        fig.add_vline(x=plot_time(opening).isoformat(),line_dash='dash',line_color='#15803d',row='all',col=1)
     fig.update_yaxes(title_text='Price (INR)',row=1,col=1)
     fig.update_yaxes(title_text='Unmatched news',categoryorder='array',categoryarray=['Negative','Neutral','Positive'],row=2,col=1)
     fig.update_xaxes(title_text='Publication / market timestamp (IST)',row=2,col=1)
@@ -140,7 +144,7 @@ def audit():
         try:
             row=json.loads(path.read_text())
             try:
-                os.kill(int(row['pid']),0)
+                os.kill(int(row.get('child_pid',row['pid'])),0)
             except (OSError,ValueError,KeyError):
                 row['status']='not running'
             row['heartbeat_age_seconds']=int((now()-parse_time(row['updated_at'])).total_seconds())
@@ -148,6 +152,14 @@ def audit():
         except (OSError,ValueError,KeyError): pass
     st.subheader('Service health and Kafka lag')
     st.dataframe(pd.DataFrame(heartbeats),hide_index=True,use_container_width=True)
+    st.subheader('Host and NLP telemetry')
+    try:
+        import psutil
+        a,b,c=st.columns(3)
+        a.metric('CPU utilization',f'{psutil.cpu_percent(interval=None):.1f}%')
+        b.metric('RAM utilization',f'{psutil.virtual_memory().percent:.1f}%')
+        c.metric('Disk utilization',f'{psutil.disk_usage(str(DATA)).percent:.1f}%')
+    except ImportError: st.caption('Host telemetry unavailable')
     st.subheader('Latest committed batches')
     batches=dates(query("SELECT *,extract(epoch FROM completed_at-started_at) AS duration_seconds FROM audit_batches ORDER BY completed_at DESC LIMIT 300"),'started_at','completed_at')
     st.dataframe(batches,hide_index=True,use_container_width=True)

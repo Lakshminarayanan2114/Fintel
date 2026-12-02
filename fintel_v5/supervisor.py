@@ -72,6 +72,7 @@ def main():
                 p=procs.get(name)
                 if p and p.poll() is None:
                     states[name]={'pid':p.pid,'status':'running'}
+                    if name=='dashboard': heartbeat(name,'running',child_pid=p.pid)
                     continue
                 if name not in next_retry:
                     attempts[name]=attempts.get(name,0)+1

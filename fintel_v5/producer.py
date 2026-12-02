@@ -27,7 +27,7 @@ STOP=threading.Event()
 def http_session():
     s=requests.Session()
     s.headers.update({'User-Agent':'Mozilla/5.0 (compatible; FinTel research dashboard)'})
-    s.mount('https://',HTTPAdapter(max_retries=Retry(total=2,backoff_factor=1,status_forcelist=[429,500,502,503,504],respect_retry_after_header=False)))
+    s.mount('https://',HTTPAdapter(max_retries=Retry(total=2,backoff_factor=1,status_forcelist=[500,502,503,504],respect_retry_after_header=False)))
     return s
 
 class Outbox:
@@ -160,7 +160,7 @@ def main():
                     # Periodic lookback heals missed sessions; never generate fake ticks.
                     today=now().date()
                     backfill=first or last_backfill!=today
-                    if backfill or session_open(now()):
+                    if backfill or session_open(now()) or session_open(now()-timedelta(minutes=5)):
                         stats=collect(kind,outbox,(5 if int(os.getenv('HISTORY_DAYS','5'))>1 else 1) if backfill else 1)
                         last_backfill=today
                     interval=int(os.getenv('STOCK_POLL_SECONDS','60'))

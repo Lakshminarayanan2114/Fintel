@@ -9,6 +9,7 @@ class Models:
         self.device=('cuda' if torch.cuda.is_available() else 'cpu') if requested=='auto' else requested
         if self.device.startswith('cuda') and not torch.cuda.is_available(): raise RuntimeError('CUDA requested but unavailable')
         self.torch=torch
+        torch.set_num_threads(max(1,int(os.getenv('NLP_CPU_THREADS','2'))))
         self.embedder=SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2',device=self.device)
         self.tokenizer=AutoTokenizer.from_pretrained('ProsusAI/finbert')
         self.model=AutoModelForSequenceClassification.from_pretrained('ProsusAI/finbert').to(self.device).eval()
@@ -30,7 +31,13 @@ class Models:
                     label=max(scores,key=scores.get)
                     result.append((label,scores['positive']-scores['negative'],scores[label],embeddings[i+j].astype(float).tolist()))
         self.sync()
-        LOG.info('NLP articles=%d seconds=%.3f device=%s',len(texts),time.monotonic()-t,self.device)
+        elapsed=time.monotonic()-t
+        LOG.info('NLP articles=%d seconds=%.3f device=%s',len(texts),elapsed,self.device)
+        from .health import heartbeat
+        telemetry={'device':self.device,'articles':len(texts),'inference_seconds':round(elapsed,3),'articles_per_second':round(len(texts)/max(elapsed,0.001),2)}
+        if self.device.startswith('cuda'):
+            telemetry.update(cuda_allocated_mb=round(self.torch.cuda.memory_allocated()/1048576,1),cuda_reserved_mb=round(self.torch.cuda.memory_reserved()/1048576,1))
+        heartbeat('nlp-models','inference complete',**telemetry)
         return result
 
 if __name__=='__main__':

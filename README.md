@@ -1,3 +1,9 @@
+# FinTel V5 — Codespaces
+
+This branch (`fintel-v5`) contains the new implementation. Start with [README_V5.md](README_V5.md) for setup, execution, testing and troubleshooting. Coding agents must also read [AGENTS.md](AGENTS.md). The following original README describes the preserved V4 implementation, not the V5 runtime.
+
+---
+
 # Fintel — Final Pipeline
 
 This repository contains an end-to-end local financial intelligence pipeline for Indian market data and financial news. It combines RSS ingestion, Kafka, Spark, Bronze/Silver/Gold data layers, PostgreSQL, and a Streamlit dashboard.
