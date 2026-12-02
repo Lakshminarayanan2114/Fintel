@@ -1,0 +1,81 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+s_venv/
+stock_venv/
+gold_venv/
+
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Test cache and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Runtime logs
+logs/
+*.log
+
+# Ignore Parquet files by default
+*.parquet
+
+# Allow the public sample Parquet file
+!sample_data/
+!sample_data/**/*.parquet
+
+# Temporary files
+*.tmp
+
+# IDE files
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+Newfolder/
+silver_news/models/
+
+#parquet files
+*.parquet
+
+#delta log files
+**/_delta_log/
+
+# Spark checkpoints and runtime state
+**/checkpoints/
+**/checkpoint/
+**/spark_tmp/
+**/state/
+ 
+# Delta Lake transaction logs
+**/_delta_log/
+ 
+# CRC and checksum files
+*.crc
+*.crc.crc
+ 
+# Runtime producer state and metrics
+**/producer_state/
+**/committed_batches/
+**/news_checkpoint.json
+**/last_checkpoint*
+**/phase1_producer_timing.csv
+
+data/audit/
+
+**/metrics/*.csv
+
+**/producer_state/
+**/news_checkpoint.json
