@@ -1,0 +1,5 @@
+.env.v5
+.venv-v5/
+.fintel-v5/
+__pycache__/
+.pytest_cache/
