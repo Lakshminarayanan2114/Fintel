@@ -15,6 +15,7 @@ from .settings import DATA, BROKER, STOCK_TOPIC, NEWS_TOPIC, now, log_setup
 from .validation import validate
 from .storage import already_committed, commit_batch
 from .models import Models
+from .health import heartbeat, lag_from_progress
 
 LOG=logging.getLogger(__name__)
 STOP=threading.Event()
@@ -109,7 +110,11 @@ def main():
             .option('checkpointLocation',str(DATA/('checkpoint-silver-'+kind)))
             .trigger(processingTime='5 seconds').start())
         LOG.info('%s streaming ready; checkpoint=%s',kind,checkpoint)
-        while not STOP.wait(2):
+        heartbeat(kind+'-stream','running')
+        while not STOP.wait(5):
+            progress=queries[0].lastProgress or {}
+            silver_progress=queries[1].lastProgress or {}
+            heartbeat(kind+'-stream','running',kafka_lag=lag_from_progress(progress),bronze_input=progress.get('numInputRows'),silver_input=silver_progress.get('numInputRows'),last_bronze_progress=progress.get('timestamp'),last_silver_progress=silver_progress.get('timestamp'))
             for q in queries:
                 if not q.isActive:
                     raise RuntimeError(str(q.exception() or 'Streaming query stopped unexpectedly'))
@@ -118,5 +123,6 @@ def main():
             try: q.stop()
             except Exception: LOG.exception('Query stop failed')
         s.stop()
+        heartbeat(kind+'-stream','stopped')
 
 if __name__=='__main__': main()

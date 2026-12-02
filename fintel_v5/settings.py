@@ -8,8 +8,8 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / '.env.v5')
 IST = ZoneInfo('Asia/Kolkata')
-DATA = ROOT / '.fintel-v5'
-DATA.mkdir(exist_ok=True)
+DATA = Path(os.getenv('FINTEL_DATA_DIR',str(ROOT / '.fintel-v5'))).resolve()
+DATA.mkdir(parents=True,exist_ok=True)
 BROKER = os.getenv('KAFKA_BROKER','127.0.0.1:9092')
 STOCK_TOPIC = os.getenv('STOCK_TOPIC','fintel-v5-stocks')
 NEWS_TOPIC = os.getenv('NEWS_TOPIC','fintel-v5-news')

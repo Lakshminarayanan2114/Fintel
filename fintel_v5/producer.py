@@ -19,6 +19,7 @@ from .companies import COMPANIES
 from .company_filter import find_matching_companies
 from .financial_filter import clean_text, evaluate_financial_news
 from .core import stock_event, stable_id
+from .health import heartbeat
 from .settings import DATA, IST, BROKER, STOCK_TOPIC, NEWS_TOPIC, now, session_open, log_setup
 LOG=logging.getLogger(__name__)
 STOP=threading.Event()
@@ -34,11 +35,17 @@ class Outbox:
         self.db=sqlite3.connect(DATA / (name+'-outbox.sqlite'),timeout=30)
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.execute('CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,topic TEXT,key TEXT,payload TEXT,delivered INTEGER DEFAULT 0,created TEXT)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS events_key_idx ON events(topic,key)')
         self.db.commit()
     def put(self,topic,key,payload):
         # Versioned delivery identity: corrections to provider bars are new messages;
         # refetching an unchanged article or bar is not a new market observation.
-        identity=stable_id(topic,key,payload.get('price'),payload.get('symbols'))
+        if payload.get('kind')=='stock':
+            last=self.db.execute('SELECT payload FROM events WHERE topic=? AND key=? ORDER BY rowid DESC LIMIT 1',(topic,key)).fetchone()
+            if last and json.loads(last[0])['price']==payload['price']: return
+            identity=stable_id(topic,key,payload['price'],payload['fetched_at'])
+        else:
+            identity=stable_id(topic,key,payload.get('symbols'))
         self.db.execute('INSERT OR IGNORE INTO events(id,topic,key,payload,created) VALUES(?,?,?,?,?)',(identity,topic,key,json.dumps(payload,ensure_ascii=False),now().isoformat()))
     def flush(self,producer):
         self.db.commit()
@@ -113,6 +120,8 @@ def collect(kind, outbox, days):
     fn=fetch_stock if kind=='stock' else fetch_news
     topic=STOCK_TOPIC if kind=='stock' else NEWS_TOPIC
     workers=max(1,min(4,int(os.getenv('FETCH_WORKERS','3'))))
+    succeeded=0
+    failures=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         tasks={pool.submit(fn,symbol,days):symbol for symbol in COMPANIES}
         for future in concurrent.futures.as_completed(tasks):
@@ -123,9 +132,12 @@ def collect(kind, outbox, days):
                     key=row.get('event_id') or row['article_id']
                     outbox.put(topic,key,row)
                 outbox.db.commit()
+                succeeded+=1
                 LOG.info('%s %s observations/accepted articles=%d',kind,symbol,len(rows))
             except Exception:
+                failures.append(symbol)
                 LOG.exception('%s fetch failed for %s; other companies unaffected',kind,symbol)
+    return {'successful_companies':succeeded,'failed_companies':failures}
 
 def main():
     p=argparse.ArgumentParser()
@@ -138,6 +150,7 @@ def main():
     producer=None
     first=True
     last_backfill=None
+    stats={}
     try:
         producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',retries=5,max_in_flight_requests_per_connection=1,request_timeout_ms=30000)
         while not STOP.is_set():
@@ -148,19 +161,23 @@ def main():
                     today=now().date()
                     backfill=first or last_backfill!=today
                     if backfill or session_open(now()):
-                        collect(kind,outbox,min(7,max(1,int(os.getenv('HISTORY_DAYS','5')))) if backfill else 1)
+                        stats=collect(kind,outbox,(5 if int(os.getenv('HISTORY_DAYS','5'))>1 else 1) if backfill else 1)
                         last_backfill=today
                     interval=int(os.getenv('STOCK_POLL_SECONDS','60'))
                 else:
-                    collect(kind,outbox,max(1,int(os.getenv('NEWS_LOOKBACK_DAYS','7'))))
+                    stats=collect(kind,outbox,max(1,int(os.getenv('NEWS_LOOKBACK_DAYS','7'))))
                     interval=int(os.getenv('NEWS_POLL_SECONDS','300'))
                 first=False
                 outbox.flush(producer)
+                pending=outbox.db.execute('SELECT count(*) FROM events WHERE delivered=0').fetchone()[0]
+                heartbeat(kind+'-producer', 'degraded' if stats.get('failed_companies') else 'running',pending=pending,**stats)
                 STOP.wait(max(5,interval))
             except Exception:
                 LOG.exception('Collector failure; pending records remain in SQLite outbox')
+                heartbeat(kind+'-producer','degraded',detail='Collector/outbox failure; see logs')
                 STOP.wait(15)
     finally:
+        heartbeat(kind+'-producer','stopped')
         outbox.close()
         if producer is not None: producer.close(timeout=30)
 
