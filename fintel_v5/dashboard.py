@@ -1,16 +1,14 @@
 """Streamlit dashboard: one historical-to-current market timeline, no sentiment carry-forward."""
 import os
-from bisect import bisect_right
 from datetime import datetime, time, timedelta
 import json
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v5.db import connect
 from fintel_v5.companies import COMPANIES
 from fintel_v5.settings import IST, DATA, now, session_open, parse_time
-from fintel_v5.core import freshness
+from fintel_v5.event_analysis import MarketSeries, HORIZONS, session_bounds, nearby_session
 
 st.set_page_config(page_title='FinTel V5',page_icon='📈',layout='wide')
 st.markdown("""<style>
@@ -40,80 +38,199 @@ def plot_time(t):
     # Plotly receives IST wall-clock labels only after explicit conversion; avoid browser timezone shifting.
     return pd.Timestamp(t).tz_convert('Asia/Kolkata').tz_localize(None)
 
-def timeline(symbol,start,end,asof):
-    lo,hi=bounds(start,end)
-    prices=dates(query("""SELECT event_time,price,source,resolution,fetched_at FROM market_prices
-        WHERE symbol=%s AND event_time>=%s AND event_time<%s ORDER BY event_time""",(symbol,lo,hi)), 'event_time','fetched_at')
-    news=dates(query("""SELECT article_id,headline,url,source,published_at,available_at,sentiment,score,confidence,category
-        FROM canonical_news WHERE symbol=%s AND published_at>=%s AND published_at<%s AND available_at<=%s
-        ORDER BY published_at,article_id""",(symbol,lo,hi,asof)), 'published_at','available_at')
-    prices=prices[prices.event_time<=asof].sort_values('event_time')
-    times=list(prices.event_time)
-    values=list(prices.price)
-    source=list(prices.source)
-    tolerance=int(os.getenv('MARKER_TOLERANCE_SECONDS','120'))
+def fmt_price(v):
+    return '—' if v is None else f'₹{v:,.2f}'
+
+def fmt_return(v):
+    return '—' if v is None else f'{v:+.2f}%'
+
+COLORS = {'positive':'#15803d','neutral':'#b7791f','negative':'#c53030'}
+
+def add_price_trace(fig, pairs, label, color):
+    if not pairs:
+        return
+    xs, ys = [], []
+    previous = None
+    for t,p in pairs:
+        if previous is not None and (t-previous).total_seconds()>120:
+            xs.append(None); ys.append(None)
+        xs.append(plot_time(t)); ys.append(p)
+        previous=t
+    fig.add_trace(go.Scatter(x=xs,y=ys,mode='lines+markers',marker={'size':2},
+        line={'color':color,'width':2},name=label,connectgaps=False,
+        hovertemplate='%{x|%d %b %H:%M IST}<br>₹%{y:,.2f}<extra>'+label+'</extra>'))
+
+def chart_style(fig,revision,mode):
+    fig.update_layout(template='plotly_white',height=445,margin={'l':55,'r':22,'t':45,'b':35},
+        hovermode='closest',legend={'orientation':'h','y':1.13,'x':0,'font':{'size':11}},
+        uirevision=revision,plot_bgcolor='#ffffff',paper_bgcolor='#ffffff',
+        font={'family':'Arial, sans-serif','color':'#243247','size':12})
+    fig.update_yaxes(title_text='Price (INR)',tickprefix='₹',tickformat=',.2f',
+        gridcolor='#e9edf2',zeroline=False,fixedrange=False,automargin=True)
+    fig.update_xaxes(title_text='Market time (IST)',type='date',showgrid=False,automargin=True,
+        tickformat='%H:%M' if mode!='History' else '%d %b<br>%H:%M')
+
+def render_chart(series,news,analyses,symbol,mode,start,end,asof,event=None):
+    fig=go.Figure()
+    pairs=list(zip(series.times,series.values))
     active=session_open(asof)
-    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[0.83,0.17],vertical_spacing=0.03)
-    for current,color,label in [(False,'#687588','Historical price'),(True,'#2563eb','Current session price')]:
-        xs,ys=[],[]
-        previous=None
-        for t,p in zip(times,values):
-            is_current=active and t.date()==asof.date()
-            if is_current!=current: continue
-            if previous is not None and (t-previous).total_seconds()>120:
-                xs.append(t);ys.append(None)
-            xs.append(t);ys.append(p);previous=t
-        if xs:
-            fig.add_trace(go.Scatter(x=[plot_time(t) for t in xs],y=ys,mode='lines+markers',marker={'size':2},line={'color':color,'width':2},name=label,connectgaps=False,hovertemplate='%{x|%d %b %H:%M IST}<br>₹%{y:,.2f}<extra>'+label+'</extra>'),row=1,col=1)
-    colors={'positive':'#15803d','neutral':'#c08425','negative':'#b91c1c'}
-    unmatched=0
-    for label,color in colors.items():
-        aligned_x,aligned_y,aligned_hover=[],[],[]
-        unaligned_x,unaligned_hover=[],[]
-        for n in news[news.sentiment==label].itertuples():
-            t=n.published_at
-            idx=bisect_right(times,t)-1
-            state=freshness(t,n.available_at,asof,int(os.getenv('FRESH_NEWS_MINUTES','15')))
-            hover=[n.headline,n.source,round(n.score,3),round(n.confidence,3),n.available_at.strftime('%d %b %H:%M:%S IST'),state]
-            if idx>=0 and times[idx].date()==t.date() and session_open(t) and 0<=(t-times[idx]).total_seconds()<=tolerance:
-                aligned_x.append(t);aligned_y.append(values[idx]);aligned_hover.append(hover+[times[idx].strftime('%H:%M:%S IST')])
+    if mode=='News reaction':
+        r=analyses[event.article_id]
+        if r['anchor'] is None:
+            st.info(r['status']+'. The article remains in the news table; no price or return is invented.')
+            return
+        anchor_t,anchor_p=r['anchor']
+        reference=r['reference']
+        opening,closing=session_bounds(r['session_day'])
+        lo=max(opening,reference-timedelta(minutes=30)) if r['kind']=='intraday' else opening
+        hi=min(closing,asof,reference+timedelta(minutes=60))
+        visible=[(t,p) for t,p in pairs if lo<=t<=hi]
+        if not visible:
+            st.info('No market observations available for this event window.')
+            return
+        add_price_trace(fig,visible,'Observed price','#2563eb')
+        pivot=event.published_at if r['kind']=='intraday' else anchor_t
+        x=plot_time(pivot)
+        if lo<pivot:
+            fig.add_vrect(x0=plot_time(lo),x1=x,fillcolor='#64748b',opacity=.06,line_width=0)
+        if pivot<hi:
+            fig.add_vrect(x0=x,x1=plot_time(hi),fillcolor='#2563eb',opacity=.045,line_width=0)
+        fig.add_vline(x=x.isoformat(),line_dash='dash',line_color=COLORS.get(event.sentiment,'#64748b'))
+        fig.add_hline(y=anchor_p,line_dash='dot',line_color='#94a3b8')
+        label='Publication' if r['kind']=='intraday' else 'First observed next-session bar (not publication)'
+        fig.add_trace(go.Scatter(x=[x],y=[anchor_p],mode='markers',
+            marker={'size':13,'symbol':'diamond','color':COLORS.get(event.sentiment,'#64748b'),'line':{'color':'white','width':1}},
+            name=label,customdata=[[event.headline,anchor_t.strftime('%d %b %H:%M:%S IST')]],
+            hovertemplate='%{customdata[0]}<br>Reference bar %{customdata[1]}<br>₹%{y:,.2f}<extra>'+label+'</extra>'))
+        chart_style(fig,f'{symbol}:event:{event.article_id}',mode)
+        fig.update_xaxes(range=[plot_time(lo),plot_time(max(hi,lo+timedelta(minutes=1)))])
+        st.plotly_chart(fig,use_container_width=True,key=f'event-chart-{symbol}-{event.article_id}',config={'displaylogo':False,'scrollZoom':True})
+        st.caption('Shading: before/after the selected reference. Only observed minute closes are plotted; missing observations remain gaps.')
+        return
+
+    visible=[(t,p) for t,p in pairs if start<=t.date()<=end]
+    for current,color,label in [(False,'#64748b','Historical price'),(True,'#2563eb','Current session price')]:
+        add_price_trace(fig,[(t,p) for t,p in visible if (active and t.date()==asof.date())==current],label,color)
+    if mode=='History':
+        bx,by=[],[]
+        for (t0,p0),(t1,p1) in zip(visible,visible[1:]):
+            if t0.date()==t1.date() or nearby_session(t0.date(),1)!=t1.date():
+                continue
+            close=session_bounds(t0.date())[1]
+            first=session_bounds(t1.date())[0]+timedelta(minutes=1)
+            if (close-t0).total_seconds()<=120 and 0<=(t1-first).total_seconds()<=120:
+                bx.extend([plot_time(t0),plot_time(t1),None]); by.extend([p0,p1,None])
+        if bx:
+            fig.add_trace(go.Scatter(x=bx,y=by,mode='lines',name='Session transition (no overnight trades)',
+                line={'color':'#94a3b8','width':1.4,'dash':'dot'},hoverinfo='skip'))
+        holidays=[x.strip() for x in os.getenv('NSE_HOLIDAYS','').split(',') if x.strip()]
+        breaks=[dict(bounds=['sat','mon']),dict(bounds=[15+31/60,9.25],pattern='hour')]
+        if holidays:
+            breaks.append(dict(values=holidays,dvalue=86400000))
+        fig.update_xaxes(rangebreaks=breaks)
+    matched=[n for n in news.itertuples() if analyses[n.article_id]['kind']=='intraday' and analyses[n.article_id]['anchor'] is not None]
+    for label,color in COLORS.items():
+        items=[n for n in matched if n.sentiment==label]
+        if not items: continue
+        fig.add_trace(go.Scatter(x=[plot_time(n.published_at) for n in items],
+            y=[analyses[n.article_id]['anchor'][1] for n in items],
+            mode='markers',name=label.title()+' news',marker={'color':color,'size':10,'symbol':'diamond','line':{'color':'white','width':1}},
+            customdata=[[n.headline,n.source,n.score,analyses[n.article_id]['anchor'][0].strftime('%H:%M:%S IST')] for n in items],
+            hovertemplate='%{customdata[0]}<br>%{customdata[1]}<br>Published %{x|%d %b %H:%M IST}<br>Sentiment %{customdata[2]:+.2f}<br>Reference bar %{customdata[3]} · ₹%{y:,.2f}<extra></extra>'))
+        if mode=='Live session' and len(matched)<=12:
+            for n in items:
+                fig.add_vline(x=plot_time(n.published_at).isoformat(),line_color=color,line_dash='dot',opacity=.45)
+    if mode=='History' and active and start<=asof.date()<=end:
+        fig.add_vline(x=plot_time(session_bounds(asof.date())[0]).isoformat(),line_color='#2563eb',line_dash='dash',opacity=.65)
+    chart_style(fig,f'{symbol}:{mode}:{start}:{end}',mode)
+    if mode=='Live session':
+        lo,hi=session_bounds(start)
+        fig.update_xaxes(range=[plot_time(lo),plot_time(hi)])
+    st.plotly_chart(fig,use_container_width=True,key=f'overview-chart-{symbol}-{mode}-{start}-{end}',config={'displaylogo':False,'scrollZoom':True})
+    if not visible: st.info('No stored market observations in this range.')
+    st.caption(f'{len(matched)} intraday news markers · {len(news)-len(matched)} other articles in the table. Off-session news is not attached to the price line. Select News reaction to inspect an individual article.')
+
+def timeline(symbol,start,end,asof):
+    mode=st.radio('Analysis view',['Live session','History','News reaction'],horizontal=True,key='analytics-view')
+    if mode=='Live session':
+        start=end=asof.date()
+    # Extra context is for overnight matching only; charts and article lists respect the selected range.
+    lo,hi=bounds(start,end)
+    extended_lo=lo-timedelta(days=14)
+    extended_hi=min(hi+timedelta(days=14),asof)
+    prices=dates(query("""SELECT event_time,price FROM market_prices
+        WHERE symbol=%s AND event_time>=%s AND event_time<%s AND event_time<=%s
+          AND available_at<=%s AND resolution='1m' ORDER BY event_time""",
+        (symbol,extended_lo,extended_hi,asof,asof)),'event_time')
+    news=dates(query("""SELECT article_id,headline,url,source,published_at,available_at,sentiment,score,confidence,category
+        FROM canonical_news WHERE symbol=%s AND published_at>=%s AND published_at<%s AND available_at<=%s AND published_at<=%s
+        ORDER BY published_at DESC,article_id""",(symbol,lo,hi,asof,asof)),'published_at','available_at')
+    series=MarketSeries(zip(prices.event_time,prices.price),asof,int(os.getenv('MARKER_TOLERANCE_SECONDS','120')))
+    analyses={n.article_id:series.analyze(n.published_at) for n in news.itertuples()}
+    shown=[(t,p) for t,p in zip(series.times,series.values) if start<=t.date()<=end]
+    matched=sum(r['anchor'] is not None and r['kind']=='intraday' for r in analyses.values())
+    next_session=sum(r['anchor'] is not None and r['kind']=='next_session' for r in analyses.values())
+    if mode!='News reaction':
+        a,b,c,d=st.columns(4)
+        a.metric('Latest displayed close',fmt_price(shown[-1][1] if shown else None))
+        b.metric('News articles',len(news))
+        c.metric('Intraday matches',matched)
+        d.metric('Other articles',len(news)-matched)
+        if shown:
+            st.caption('Latest displayed observation: '+shown[-1][0].strftime('%d %b %H:%M:%S IST')+' · Provider may be delayed')
+        render_chart(series,news,analyses,symbol,mode,start,end,asof)
+    else:
+        if news.empty:
+            st.info('No canonical news for this company and date range. Choose another range or company.')
+        else:
+            selection_labels={n.article_id:f"{n.published_at:%d %b %H:%M} · {n.sentiment.title()} · {n.headline}" for n in news.itertuples()}
+            selected=st.selectbox('Select a news event to focus the chart',list(selection_labels),
+                format_func=selection_labels.__getitem__,key=f'event-focus-{symbol}')
+            event=news.loc[news.article_id==selected].iloc[0]
+            r=analyses[selected]
+            st.markdown('**'+str(event.headline).replace('*','\\*')+'**')
+            st.caption(f"{event.published_at:%d %b %Y %H:%M:%S} IST · {event.source} · {event.sentiment.title()} · Score {event.score:+.2f} · Confidence {event.confidence:.0%}")
+            st.caption('Available to FinTel: '+event.available_at.strftime('%d %b %H:%M:%S IST')+' · '+r['status'])
+            if r['kind']=='next_session':
+                st.info('Outside trading hours: the chart and horizon returns start at the first observed bar of the next configured session, NOT the original publication time. This is a separate retrospective comparison.')
+            a,b,c,d,e=st.columns(5)
+            a.metric('Reference close',fmt_price(r['anchor'][1] if r['anchor'] else None))
+            for col,h in zip((b,c,d,e),HORIZONS):
+                col.metric(f'+{h} min',fmt_return(r['returns'][h]))
+            if r['kind']=='next_session':
+                st.caption('Prior near-close → first observed next-session close: '+fmt_return(r['overnight_gap']))
             else:
-                unaligned_x.append(t);unaligned_hover.append(hover+['No corresponding market observation']);unmatched+=1
-        common='%{customdata[0]}<br>%{customdata[1]}<br>Published %{x|%d %b %H:%M IST}<br>Sentiment score %{customdata[2]} · confidence %{customdata[3]}<br>Available %{customdata[4]}<br>%{customdata[5]}<br>%{customdata[6]}<extra></extra>'
-        fig.add_trace(go.Scatter(x=[plot_time(t) for t in aligned_x],y=aligned_y,customdata=aligned_hover,mode='markers',name=label.title()+' news',legendgroup=label,marker={'size':10,'color':color,'symbol':'diamond','line':{'color':'white','width':1}},hovertemplate=common),row=1,col=1)
-        fig.add_trace(go.Scatter(x=[plot_time(t) for t in unaligned_x],y=[label.title()]*len(unaligned_x),customdata=unaligned_hover,mode='markers',name=label.title()+' news (unmatched)',legendgroup=label,showlegend=False,marker={'size':8,'color':color},hovertemplate=common),row=2,col=1)
-    if active and start<=asof.date()<=end:
-        opening=datetime.combine(asof.date(),time(9,15),IST)
-        fig.add_vrect(x0=plot_time(opening).isoformat(),x1=plot_time(asof).isoformat(),fillcolor='#16a34a',opacity=0.05,line_width=0,row=1,col=1)
-        fig.add_vline(x=plot_time(opening).isoformat(),line_dash='dash',line_color='#15803d',row='all',col=1)
-    fig.update_yaxes(title_text='Price (INR)',row=1,col=1)
-    fig.update_yaxes(title_text='Unmatched news',categoryorder='array',categoryarray=['Negative','Neutral','Positive'],row=2,col=1)
-    fig.update_xaxes(title_text='Publication / market timestamp (IST)',row=2,col=1)
-    fig.update_layout(template='plotly_white',height=560,margin={'l':45,'r':15,'t':20,'b':30},hovermode='closest',legend={'orientation':'h','y':1.07,'x':0},uirevision=f'{symbol}:{start}:{end}')
-    st.plotly_chart(fig,use_container_width=True,key=f'timeline-{symbol}-{start}-{end}',config={'displaylogo':False,'scrollZoom':True})
-    st.caption('Minute-bar closes supplied by Yahoo Finance (may be delayed), not exchange trade ticks. Grey = historical; blue = current session. News uses publication time and the last available matching bar within tolerance. Unmatched or outside-session articles are in the lower strip, not attached to a price. Associations are not causal.')
-    if prices.empty: st.info('No market observations for this range. News remains independent.')
+                st.caption('30-minute pre-event movement: '+fmt_return(r['pre_return']))
+            render_chart(series,news,analyses,symbol,mode,start,end,asof,event)
+    st.subheader('News & observed market reactions')
+    st.caption(f'{matched} intraday matches · {next_session} next-session matches · {len(news)-matched-next_session} unavailable or pending. Choose News reaction above to inspect a headline.')
     if not news.empty:
-        news['freshness']=[freshness(p,a,asof,int(os.getenv('FRESH_NEWS_MINUTES','15'))) for p,a in zip(news.published_at,news.available_at)]
-        display=news[['published_at','headline','sentiment','score','confidence','source','available_at','freshness','url']].sort_values('published_at',ascending=False)
-        st.dataframe(display,hide_index=True,use_container_width=True,column_config={'url':st.column_config.LinkColumn('Article'),'published_at':st.column_config.DatetimeColumn('Published (IST)',format='DD MMM HH:mm'),'available_at':st.column_config.DatetimeColumn('Available (IST)',format='DD MMM HH:mm')})
-        selected=st.selectbox('Inspect event reaction',options=news.article_id.tolist(),format_func=lambda x:news.loc[news.article_id==x,'headline'].iloc[0],key='event-select')
-        event=news.loc[news.article_id==selected].iloc[0]
-        t=event.published_at
-        idx=bisect_right(times,t)-1
-        reaction=[]
-        if idx>=0 and times[idx].date()==t.date() and session_open(t) and (t-times[idx]).total_seconds()<=tolerance:
-            for minutes in (5,15,30,60):
-                target=t+timedelta(minutes=minutes)
-                j=bisect_right(times,target)-1
-                # Do not report a horizon until wall clock and corresponding market observations reach it.
-                value=None
-                if target<=asof and j>=0 and times[-1]>=target and times[j].date()==t.date() and session_open(target) and 0<=(target-times[j]).total_seconds()<=tolerance:
-                    value=(values[j]/values[idx]-1)*100
-                reaction.append({'Horizon (minutes)':minutes,'Observed return (%)':value})
-        if reaction:
-            st.dataframe(pd.DataFrame(reaction),hide_index=True)
-            st.caption('Retrospective observed returns relative to last completed pre-event bar; not causal or benchmark-adjusted. Unavailable horizons remain blank.')
+        table=[]
+        for n in news.itertuples():
+            r=analyses[n.article_id]
+            row={'Published (IST)':n.published_at.strftime('%d %b %Y %H:%M:%S'),
+                'Headline':n.headline,'Sentiment':n.sentiment.title(),'Score':float(n.score),
+                'Match':r['status'],'Reference (IST)':r['anchor'][0].strftime('%d %b %H:%M:%S') if r['anchor'] else None,
+                'Reference price':r['anchor'][1] if r['anchor'] else None,
+                **{f'+{h}m (%)':r['returns'][h] for h in HORIZONS},
+                'Session gap (%)':r['overnight_gap'],
+                'Available (IST)':n.available_at.strftime('%d %b %Y %H:%M:%S'),'Source':n.source,'Article':n.url}
+            table.append(row)
+        frame=pd.DataFrame(table)
+        config={'Headline':st.column_config.TextColumn('Headline',width='large'),
+                'Article':st.column_config.LinkColumn('Article'),
+                'Reference price':st.column_config.NumberColumn('Reference price',format='%.2f'),
+                'Score':st.column_config.NumberColumn('Score',format='%+.2f')}
+        config.update({f'+{h}m (%)':st.column_config.NumberColumn(f'+{h}m (%)',format='%+.2f') for h in HORIZONS})
+        config['Session gap (%)']=st.column_config.NumberColumn('Session gap (%)',format='%+.2f')
+        def return_color(v):
+            if pd.isna(v) or v==0: return ''
+            return 'color: #15803d' if v>0 else 'color: #c53030'
+        styled=frame.style.map(return_color,subset=[f'+{h}m (%)' for h in HORIZONS]+['Session gap (%)'])
+        st.dataframe(styled,hide_index=True,use_container_width=True,height=min(380,90+35*len(frame)),column_config=config)
+    else:
+        st.info('No news for the selected company and dates.')
+    st.caption('Returns compare observed minute closes; they are not causal effects or benchmark-adjusted returns. Off-session horizons start at the first observed next-session bar. Missing or unfinished horizons stay blank. Historical prices may include subsequent provider corrections.')
 
 def market_overview(asof):
     df=dates(query("""SELECT DISTINCT ON(symbol) symbol,event_time,price,source FROM market_prices WHERE event_time<=%s ORDER BY symbol,event_time DESC""",(asof,)),'event_time')
@@ -169,7 +286,7 @@ def audit():
 st.title('FinTel | Market Intelligence')
 symbol=st.sidebar.selectbox('Company',list(COMPANIES),format_func=lambda s:f"{s} — {COMPANIES[s]['name']}")
 today=now().date()
-selected=st.sidebar.date_input('Chart date range (IST)',value=(today-timedelta(days=4),today),max_value=today)
+selected=st.sidebar.date_input('History / event date range (IST)',value=(today-timedelta(days=4),today),max_value=today)
 if not isinstance(selected,(tuple,list)) or len(selected)!=2:
     st.info('Select a start and end date.');st.stop()
 start,end=selected
@@ -185,7 +302,7 @@ def render():
         dashboard,analytics,audit_tab=st.tabs(['Dashboard','Analytics','Audit'])
         with dashboard: market_overview(asof)
         with analytics:
-            st.subheader(symbol+' — historical to current market timeline')
+            st.subheader(symbol+' | Price & news analytics')
             timeline(symbol,start,end,asof)
         with audit_tab: audit()
     except Exception as e:
