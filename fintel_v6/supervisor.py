@@ -1,0 +1,52 @@
+"""Foreground supervisor; starts all services using the active single venv."""
+import os,sys,time,signal,uuid,subprocess,threading,logging
+from .common.settings import ROOT,DATA,MODE,now,log_setup
+from .common.db import execute
+from .audit.log import loop,drain
+LOG=logging.getLogger(__name__)
+def main():
+    log_setup(); stop=threading.Event()
+    for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,lambda *_:stop.set())
+    os.environ.setdefault('FINTEL_RUN_ID',uuid.uuid4().hex)
+    run=os.environ['FINTEL_RUN_ID']
+    subprocess.run([sys.executable,'-m','fintel_v6.common.infra'],cwd=ROOT,check=True)
+    execute('INSERT INTO pipeline_runs VALUES(%s,%s,%s,NULL,%s)',(run,MODE,now(),'RUNNING'))
+    specs={'engine':['-m','fintel_v6.engine'],
+           'news':['-m','fintel_v6.common.producer','news'],
+           'stock':['-m','fintel_v6.common.producer','stock']}
+    if os.getenv('V6_SKIP_DASHBOARD','false').lower()!='true':
+        specs['dashboard']=['-m','streamlit','run','fintel_v6/dashboard.py','--server.address','127.0.0.1','--server.port',os.getenv('STREAMLIT_PORT','8501'),'--server.headless','true']
+    processes={}; retries={}; audit=threading.Thread(target=loop,args=(stop,),daemon=True); audit.start()
+    def launch(name):
+        kw={}
+        if os.name=='nt': kw['creationflags']=subprocess.CREATE_NEW_PROCESS_GROUP
+        p=subprocess.Popen([sys.executable,*specs[name]],cwd=ROOT,**kw)
+        processes[name]=p; LOG.info('START %s pid=%d',name,p.pid)
+    def terminate(p):
+        if p.poll() is not None:return
+        try:
+            if os.name=='nt': p.send_signal(signal.CTRL_BREAK_EVENT)
+            else: p.terminate()
+        except OSError: p.terminate()
+    try:
+        for name in specs: launch(name)
+        while not stop.wait(1):
+            for name,p in list(processes.items()):
+                if p.poll() is not None:
+                    retry=retries.setdefault(name,time.monotonic()+5)
+                    if time.monotonic()>=retry:
+                        LOG.warning('RESTART %s previous exit=%s',name,p.returncode)
+                        launch(name); retries.pop(name,None)
+    finally:
+        for name in ('news','stock','engine','dashboard'):
+            p=processes.get(name)
+            if not p: continue
+            terminate(p)
+            try: p.wait(timeout=60 if name=='engine' else 20)
+            except subprocess.TimeoutExpired: p.kill(); p.wait()
+        audit.join(timeout=5)
+        try:
+            while drain(): pass
+            execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('STOPPED',run))
+        except Exception: LOG.exception('Final audit sync failed; spool retained')
+if __name__=='__main__': main()

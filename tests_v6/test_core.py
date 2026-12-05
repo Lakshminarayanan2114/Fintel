@@ -1,0 +1,35 @@
+import numpy as np
+from datetime import datetime,timezone
+from fintel_v6.common.news import source_policy,clean
+from fintel_v6.common.providers import Simulator,observation
+from fintel_v6.common.nse import rows
+from fintel_v6.silver.index import financial_signature,SemanticIndex
+def test_source_policy():
+    assert source_policy('https://www.facebook.com/x','https://news.google.com/x','Fake')=='blocked'
+    assert source_policy('https://www.reuters.com','https://news.google.com/x','Reuters')=='trusted'
+    assert source_policy('https://reuters.com.evil.test','https://news.google.com/x','Reuters')=='unverified'
+def test_clean():
+    assert clean('<b>TCS</b> &amp; news')=='TCS & news'
+def test_registry_csv():
+    assert rows('SYMBOL, NAME OF COMPANY\nTCS,Tata Consultancy Services\n')[0]['NAME OF COMPANY']=='Tata Consultancy Services'
+def test_gbm():
+    a=Simulator({'open':100,'close':101},42); b=Simulator({'open':100,'close':101},42)
+    t=datetime(2026,12,1,tzinfo=timezone.utc)
+    events=[a.next('TCS','run',i,t) for i in range(100)]
+    assert events==[b.next('TCS','run',i,t) for i in range(100)]
+    assert len({r['event_id'] for r in events})==100
+    assert len({r['price'] for r in events})>1
+    assert all(r['price']>0 and r['volume']>0 and r['mode']=='sim' for r in events)
+def test_snapshot_id():
+    a=observation('TCS',101,'Yahoo','2026-12-01T10:00:00+00:00')
+    b=observation('TCS',101,'Yahoo','2026-12-01T10:00:00+00:00')
+    assert a['event_id']==b['event_id']
+def test_fact_guard():
+    assert financial_signature('invests 500 crore')!=financial_signature('invests 700 crore')
+    assert financial_signature('invests 500 crore')!=financial_signature('not investing 500 crore')
+def test_exact_cosine():
+    ix=SemanticIndex(); ix.enabled=True; t=datetime.now(timezone.utc)
+    ix.add(dict(symbol='TCS',article_id='old',embedding=[1.,0.],text='TCS invests 500 crore',published_at=t))
+    found,score=ix.match('TCS',np.array([1.,0.],dtype='float32'),'TCS investment 500 crore',t)
+    assert found['article_id']=='old' and score>.99
+    assert ix.match('TCS',np.array([1.,0.],dtype='float32'),'TCS cancels 700 crore',t)[0] is None

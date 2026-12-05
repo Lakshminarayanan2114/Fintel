@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source .venv-v6/bin/activate
+export PYSPARK_PYTHON="$VIRTUAL_ENV/bin/python"
+export PYSPARK_DRIVER_PYTHON="$VIRTUAL_ENV/bin/python"
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
+export TZ=UTC
+if [[ "${EXTERNAL_POSTGRES:-false}" == "true" ]]; then
+  docker compose --env-file .env.v6 -f compose.v6.yml -p fintelv6 up -d kafka
+else
+  docker compose --env-file .env.v6 -f compose.v6.yml -p fintelv6 up -d
+fi
+exec python -m fintel_v6.supervisor

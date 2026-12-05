@@ -1,0 +1,51 @@
+"""Bounded sending loop. Accepted events survive broker disconnects on disk."""
+import sqlite3,json,time,logging,uuid
+from kafka import KafkaProducer
+from .settings import DATA,BROKER,now
+from ..audit.log import record
+LOG=logging.getLogger(__name__)
+class Outbox:
+    def __init__(self,kind): self.path=DATA/(kind+'-outbox.sqlite'); self.kind=kind
+    def db(self):
+        c=sqlite3.connect(self.path,timeout=10)
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,topic TEXT,k TEXT,body TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,created REAL)')
+        return c
+    def put(self,topic,events):
+        with self.db() as c:
+            for e in events:
+                # News exact delivery identity includes company mapping. Stock
+                # publication id distinct from market observation id.
+                ident=e.get('publication_id') or e.get('delivery_id') or uuid.uuid4().hex
+                if e['kind']=='news' and not e.get('control'):
+                    ident=e['article_id']+':'+e['symbol']
+                    if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
+                c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],json.dumps(e,default=str)))
+            c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
+    def send_loop(self,stop):
+        producer=None; last=time.monotonic(); sent=0; batch=0; started=now(); perf=time.perf_counter()
+        try:
+            while not stop.is_set():
+                try:
+                    if producer is None:
+                        producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',retries=5,linger_ms=10,max_block_ms=5000,request_timeout_ms=10000)
+                    with self.db() as c: rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
+                    futures=[(i,producer.send(topic,key=k.encode(),value=body.encode())) for i,topic,k,body in rows]
+                    done=[]
+                    for i,f in futures:
+                        f.get(timeout=12); done.append((i,))
+                    with self.db() as c: c.executemany('DELETE FROM pending WHERE id=?',done)
+                    sent+=len(done)
+                    if time.monotonic()-last>=5:
+                        with self.db() as c: pending=c.execute('SELECT count(*) FROM pending').fetchone()[0]
+                        record('producer_'+self.kind,'producer-'+self.kind,batch,started,perf,input_count=sent,output_count=sent,pending=pending)
+                        last=time.monotonic(); batch+=1; sent=0; started=now(); perf=time.perf_counter()
+                    if not rows: stop.wait(.05)
+                except Exception as exc:
+                    LOG.warning('%s broker unavailable; outbox retained: %s',self.kind,type(exc).__name__)
+                    if producer:
+                        producer.close(timeout=1); producer=None
+                    stop.wait(2)
+        finally:
+            if producer: producer.close(timeout=3)

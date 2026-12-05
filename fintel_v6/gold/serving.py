@@ -1,0 +1,86 @@
+"""Idempotent PostgreSQL projection of committed Delta batches.
+A disconnected database leaves the streaming checkpoint uncommitted; the
+supervisor restarts the engine and retries. Gold Delta remains authoritative.
+"""
+import logging,time,os
+from datetime import timezone
+from pyspark.sql import functions as F
+from ..common.settings import DATA,now,MODE
+from ..common.db import connect
+from ..common.spark import lineage
+from ..audit.log import record
+LOG=logging.getLogger(__name__)
+def timestamp(t):
+    return t.astimezone(timezone.utc) if t is not None else None
+def tup(row,cols):
+    d=row.asDict() if hasattr(row,'asDict') else row
+    return tuple(timestamp(d[k]) if hasattr(d[k],'tzinfo') else d[k] for k in cols)
+def bulk(c,table,cols,rows,keys):
+    if not rows: return
+    updates=','.join(k+'=excluded.'+k for k in cols if k not in keys)
+    with c.cursor() as cur:
+        cur.executemany('INSERT INTO '+table+' ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT ('+','.join(keys)+') DO UPDATE SET '+updates,rows)
+def start(s,name,source,handler):
+    qid=lineage(name)
+    def process(batch,bid):
+        started=now(); perf=time.perf_counter()
+        try:
+            with connect() as c:
+                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
+                if not lock.rowcount: return
+                output=handler(c,batch)
+            record(name,qid,bid,started,perf,output_count=output)
+        except Exception as exc:
+            record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            raise
+    return (s.readStream.format('delta').load(str(source)).writeStream.queryName(name)
+        .foreachBatch(process).outputMode('append').option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(processingTime=os.getenv('SERVING_TRIGGER','2')+' seconds').start())
+def stock(c,batch):
+    df=batch.where('NOT control').withColumn('bar',F.window('event_time','1 minute'))
+    # A single aggregation for latest quote and minute chart OHLC. No tick-by-tick SQL writes.
+    rows=(df.groupBy('symbol','bar')
+        .agg(F.min_by('price','event_time').alias('open'),F.max_by('price','event_time').alias('close'),
+             F.min('price').alias('low'),F.max('price').alias('high'),F.count('*').alias('tick_count'),
+             F.sum(F.when(F.col('volume_kind')=='trade',F.col('volume'))).alias('volume'),
+             F.max_by(F.struct('event_id','event_time','fetched_at','price','source','volume','mode'),'event_time').alias('last'))
+        .collect())
+    with c.cursor() as cur:
+        cur.executemany("""INSERT INTO market_bars VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(symbol,bar_start) DO UPDATE SET high=greatest(market_bars.high,excluded.high),
+            low=least(market_bars.low,excluded.low),close=excluded.close,tick_count=market_bars.tick_count+excluded.tick_count,
+            volume=CASE WHEN market_bars.volume IS NULL AND excluded.volume IS NULL THEN NULL
+                ELSE coalesce(market_bars.volume,0)+coalesce(excluded.volume,0) END""",
+            [(r.symbol,timestamp(r.bar.start),timestamp(r.bar.end),r.open,r.high,r.low,r.close,r.tick_count,r.volume) for r in rows])
+        cur.executemany("""INSERT INTO latest_market(symbol,event_id,event_time,fetched_at,price,volume,source,mode)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(symbol) DO UPDATE SET event_id=excluded.event_id,
+            event_time=excluded.event_time,fetched_at=excluded.fetched_at,price=excluded.price,volume=excluded.volume,
+            source=excluded.source,mode=excluded.mode WHERE excluded.event_time>=latest_market.event_time""",
+            [(r.symbol,r.last.event_id,timestamp(r.last.event_time),timestamp(r.last.fetched_at),r.last.price,r.last.volume,r.last.source,r.last.mode) for r in rows])
+    return len(rows)
+def news(c,batch):
+    rows=batch.where("outcome='CANONICAL'").collect()
+    cols=('article_id','symbol','headline','publisher','url','published_at','fetched_at','available_at','sentiment','positive','negative','neutral','score','model','dedup_status')
+    vals=[]
+    for r in rows:
+        d=r.asDict(); d.update(available_at=now(),dedup_status='CANONICAL'); vals.append(tup(d,cols))
+    bulk(c,'news',cols,vals,('article_id','symbol'))
+    # Fresh preliminary informational alert, not a trading recommendation.
+    with c.cursor() as cur:
+        cur.executemany("""INSERT INTO alerts(article_id,symbol,created_at,score,price,price_time,status)
+            SELECT %s,%s,now(),%s,m.price,m.event_time,'PRELIMINARY' FROM (SELECT 1) x
+            LEFT JOIN latest_market m ON m.symbol=%s AND m.event_time>=now()-interval '3 minutes'
+            ON CONFLICT(article_id,symbol) DO NOTHING""",
+            [(r.article_id,r.symbol,r.score,r.symbol) for r in rows if not r.historical and abs(r.score)>=.6 and (now()-timestamp(r.published_at)).total_seconds()<=600])
+    return len(rows)
+STOCK=('symbol','window_start','window_end','open','high','low','close','tick_count','volume','volatility')
+JOIN=STOCK+('news_count','avg_sentiment','positive_count','negative_count','neutral_count','price_change_pct')
+def gold(c,batch,joined):
+    rows=batch.where("symbol <> '__CLOCK__'").collect(); cols=JOIN if joined else STOCK
+    bulk(c,'gold_join' if joined else 'gold_stock',cols,[tup(r,cols) for r in rows],('symbol','window_start'))
+    return len(rows)
+def all_queries(s):
+    return [start(s,'serving_stock',DATA/'silver'/'stock',stock),
+        start(s,'serving_news',DATA/'silver'/'news',news),
+        start(s,'serving_gold_stock',DATA/'gold'/'stock',lambda c,b: gold(c,b,False)),
+        start(s,'serving_gold_join',DATA/'gold'/'joined',lambda c,b: gold(c,b,True))]

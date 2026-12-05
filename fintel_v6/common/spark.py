@@ -1,0 +1,32 @@
+import os,uuid
+from pathlib import Path
+from pyspark.sql import SparkSession
+from delta import configure_spark_with_delta_pip
+from .settings import DATA
+def session():
+    os.environ.setdefault('SPARK_LOCAL_IP','127.0.0.1')
+    builder=(SparkSession.builder.appName('FinTel V6').master(os.getenv('SPARK_MASTER','local[3]'))
+        .config('spark.driver.memory',os.getenv('SPARK_DRIVER_MEMORY','3g'))
+        .config('spark.sql.session.timeZone','UTC')
+        .config('spark.sql.shuffle.partitions',os.getenv('SPARK_SHUFFLE_PARTITIONS','4'))
+        .config('spark.sql.extensions','io.delta.sql.DeltaSparkSessionExtension')
+        .config('spark.sql.catalog.spark_catalog','org.apache.spark.sql.delta.catalog.DeltaCatalog')
+        .config('spark.python.worker.reuse','true')
+        .config('spark.sql.execution.arrow.pyspark.enabled','true')
+        .config('spark.ui.enabled','false')
+        .config('spark.scheduler.mode','FAIR'))
+    s=configure_spark_with_delta_pip(builder,extra_packages=['org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3']).getOrCreate()
+    s.sparkContext.setLogLevel('WARN')
+    return s
+def ensure(s,path,schema):
+    if not (Path(path)/'_delta_log').exists():
+        s.createDataFrame([],schema).write.format('delta').mode('errorifexists').save(str(path))
+def lineage(name):
+    p=DATA/'checkpoints'/name/'fintel-lineage'
+    p.parent.mkdir(parents=True,exist_ok=True)
+    if not p.exists(): p.write_text(uuid.uuid4().hex)
+    return p.read_text().strip()
+def delta_sink(df,name,path,trigger=None):
+    return (df.writeStream.format('delta').queryName(name).outputMode('append')
+        .option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(processingTime=trigger or os.getenv('TRIGGER_SECONDS','1')+' seconds').start(str(path)))
