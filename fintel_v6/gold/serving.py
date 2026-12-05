@@ -42,21 +42,31 @@ def stock(c,batch):
     rows=(df.groupBy('symbol','bar')
         .agg(F.min_by('price','event_time').alias('open'),F.max_by('price','event_time').alias('close'),
              F.min('price').alias('low'),F.max('price').alias('high'),F.count('*').alias('tick_count'),
+             F.min('event_time').alias('first_event_time'),F.max('event_time').alias('last_event_time'),
              F.sum(F.when(F.col('volume_kind')=='trade',F.col('volume'))).alias('volume'),
              F.max_by(F.struct('event_id','event_time','fetched_at','price','source','volume','mode'),'event_time').alias('last'))
         .collect())
     with c.cursor() as cur:
-        cur.executemany("""INSERT INTO market_bars VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        cur.executemany("""INSERT INTO market_bars(symbol,bar_start,bar_end,open,high,low,close,tick_count,volume,first_event_time,last_event_time) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(symbol,bar_start) DO UPDATE SET high=greatest(market_bars.high,excluded.high),
-            low=least(market_bars.low,excluded.low),close=excluded.close,tick_count=market_bars.tick_count+excluded.tick_count,
+            low=least(market_bars.low,excluded.low),
+            open=CASE WHEN market_bars.first_event_time IS NULL OR excluded.first_event_time<market_bars.first_event_time THEN excluded.open ELSE market_bars.open END,
+            close=CASE WHEN market_bars.last_event_time IS NULL OR excluded.last_event_time>=market_bars.last_event_time THEN excluded.close ELSE market_bars.close END,
+            first_event_time=least(market_bars.first_event_time,excluded.first_event_time),last_event_time=greatest(market_bars.last_event_time,excluded.last_event_time),
+            tick_count=market_bars.tick_count+excluded.tick_count,
             volume=CASE WHEN market_bars.volume IS NULL AND excluded.volume IS NULL THEN NULL
                 ELSE coalesce(market_bars.volume,0)+coalesce(excluded.volume,0) END""",
-            [(r.symbol,timestamp(r.bar.start),timestamp(r.bar.end),r.open,r.high,r.low,r.close,r.tick_count,r.volume) for r in rows])
+            [(r.symbol,timestamp(r.bar.start),timestamp(r.bar.end),r.open,r.high,r.low,r.close,r.tick_count,r.volume,timestamp(r.first_event_time),timestamp(r.last_event_time)) for r in rows])
         cur.executemany("""INSERT INTO latest_market(symbol,event_id,event_time,fetched_at,price,volume,source,mode)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(symbol) DO UPDATE SET event_id=excluded.event_id,
             event_time=excluded.event_time,fetched_at=excluded.fetched_at,price=excluded.price,volume=excluded.volume,
             source=excluded.source,mode=excluded.mode WHERE excluded.event_time>=latest_market.event_time""",
             [(r.symbol,r.last.event_id,timestamp(r.last.event_time),timestamp(r.last.fetched_at),r.last.price,r.last.volume,r.last.source,r.last.mode) for r in rows])
+        # Sample the latest observation of each symbol in this microbatch.
+        cur.executemany("""INSERT INTO market_samples VALUES(%s,date_trunc('second',%s::timestamptz),%s,%s)
+            ON CONFLICT(symbol,sample_at) DO UPDATE SET event_time=excluded.event_time,price=excluded.price
+            WHERE excluded.event_time>=market_samples.event_time""",
+            [(r.symbol,timestamp(r.last.event_time),timestamp(r.last.event_time),r.last.price) for r in rows])
     return len(rows)
 def news(c,batch):
     rows=batch.where("outcome='CANONICAL'").collect()

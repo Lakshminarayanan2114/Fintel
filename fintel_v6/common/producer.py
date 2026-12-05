@@ -23,7 +23,36 @@ def run(kind,stop):
     normal=concurrent.futures.ThreadPoolExecutor(max_workers=4)
     priority=concurrent.futures.ThreadPoolExecutor(max_workers=2)
     jobs={}; last={}; seen_request={}; cache={}; seq={}; rows=[]; last_registry=0; last_sub=0; last_clock=0
-    tick_at=time.monotonic(); run_id=uuid.uuid4().hex; next_registry=0
+    run_id=uuid.uuid4().hex; next_registry=0
+    cache_lock=threading.Lock()
+    # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
+    # generation for symbols that are already active.
+    def ticker():
+        deadline=time.monotonic()
+        while not stop.is_set():
+            try:
+                t=now(); events=[]
+                with cache_lock:
+                    for sym,state in list(cache.items()):
+                        seq[sym]=seq.get(sym,0)+1
+                        if LIVE:
+                            event=dict(state); event['snapshot']=True
+                        else:
+                            event=state.next(sym,run_id,seq[sym],t)
+                        event['publication_id']=stable(run_id,sym,seq[sym])
+                        event['published_at']=t.isoformat()
+                        events.append(event)
+                if events: out.put(topic,events)
+            except Exception:
+                LOG.exception('Ticker persistence failed')
+                stop.set()
+            deadline+=.1
+            if deadline<time.monotonic(): deadline=time.monotonic()
+            stop.wait(max(0.,deadline-time.monotonic()))
+    ticker_thread=None
+    if kind=='stock':
+        ticker_thread=threading.Thread(target=ticker,daemon=True,name='100ms-publisher')
+        ticker_thread.start()
     try:
         while not stop.is_set():
             mono=time.monotonic()
@@ -36,9 +65,10 @@ def run(kind,stop):
                 except Exception: LOG.warning('Subscription refresh failed; cached active list retained')
                 last_sub=mono
             active_symbols={r['symbol'] for r in rows}
-            for symbol in list(cache):
-                if symbol not in active_symbols: cache.pop(symbol,None)
-            for symbol,(future,request,started,perf) in list(jobs.items()):
+            with cache_lock:
+                for symbol in list(cache):
+                    if symbol not in active_symbols: cache.pop(symbol,None); last.pop(symbol,None)
+            for symbol,(future,request,started,perf,was_urgent) in list(jobs.items()):
                 if not future.done(): continue
                 del jobs[symbol]; last[symbol]=mono; seen_request[symbol]=request
                 try:
@@ -53,11 +83,15 @@ def run(kind,stop):
                             result['event_id']=old['event_id']; result['event_time']=old['event_time']
                         elif result['timestamp_quality']=='fetch':
                             result['event_id']=stable(result['event_id'],result['fetched_at'])
-                        cache[symbol]=result
+                        with cache_lock:
+                            if symbol in active_symbols: cache[symbol]=result
                         status(symbol,kind,'LIVE_QUOTE',result['source'])
+                        record('provider_stock','provider-stock-'+symbol,int(time.time()*1000),started,perf,input_count=1,output_count=1,source=result['source'])
                     elif symbol not in cache:
-                        cache[symbol]=Simulator(result,int(stable(run_id,symbol)[:12],16))
+                        with cache_lock:
+                            if symbol in active_symbols: cache[symbol]=Simulator(result,int(stable(run_id,symbol)[:12],16))
                         status(symbol,kind,'SIMULATING','previous close='+str(result['close']))
+                        record('provider_stock','provider-stock-'+symbol,int(time.time()*1000),started,perf,input_count=1,output_count=1,source='previous-session OHLC')
                 except Exception as exc:
                     status(symbol,kind,'UNAVAILABLE',type(exc).__name__)
                     record('provider_'+kind,'provider-'+kind+'-'+symbol,int(time.time()*1000),started,perf,status='FAILED',error=type(exc).__name__)
@@ -68,27 +102,10 @@ def run(kind,stop):
                 urgent=(sym in seen_request and request>seen_request[sym]) or (not row['nifty50'] and sym not in seen_request)
                 if sym in jobs or (not urgent and mono-last.get(sym,-1e9)<interval): continue
                 if kind=='stock' and not LIVE and sym in cache: continue
-                if len(jobs)>=6 and not urgent: continue
-                if len(jobs)>=8: break
+                if not urgent and sum(not j[4] for j in jobs.values())>=4: continue
+                if urgent and sum(j[4] for j in jobs.values())>=2: continue
                 fn=fetch if kind=='news' else fetch_stock
-                jobs[sym]=((priority if urgent else normal).submit(fn,row),request,now(),time.perf_counter())
-            if kind=='stock' and mono>=tick_at:
-                t=now(); events=[]
-                for sym,state in list(cache.items()):
-                    if sym not in active_symbols: continue
-                    seq[sym]=seq.get(sym,0)+1
-                    if LIVE:
-                        # 100ms publication of a cached observation, not new trades.
-                        # Silver removes repeated observation IDs.
-                        event=dict(state)
-                        event['snapshot']=True
-                    else:
-                        event=state.next(sym,run_id,seq[sym],t)
-                    event['publication_id']=stable(run_id,sym,seq[sym])
-                    event['published_at']=t.isoformat()
-                    events.append(event)
-                if events: out.put(topic,events)
-                tick_at=max(tick_at+.1,time.monotonic())
+                jobs[sym]=((priority if urgent else normal).submit(fn,row),request,now(),time.perf_counter(),urgent)
             if mono-last_clock>=10:
                 t=now().isoformat()
                 out.put(topic,[dict(kind=kind,symbol='__CLOCK__',event_id=stable(run_id,t),article_id=stable(run_id,t),event_time=t,published_at=t,fetched_at=t,control=True,mode=MODE)])
@@ -96,10 +113,12 @@ def run(kind,stop):
             stop.wait(.02 if kind=='stock' else .1)
     finally:
         normal.shutdown(wait=False,cancel_futures=True); priority.shutdown(wait=False,cancel_futures=True)
+        stop.set()
+        if ticker_thread: ticker_thread.join(timeout=12)
         sender.join(timeout=15)
 def main():
     p=argparse.ArgumentParser(); p.add_argument('kind',choices=['stock','news']); a=p.parse_args()
     log_setup(); stop=threading.Event()
-    for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,lambda *_:stop.set())
+    for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
     run(a.kind,stop)
 if __name__=='__main__': main()

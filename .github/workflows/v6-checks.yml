@@ -11,6 +11,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install pytest numpy requests feedparser python-dotenv "psycopg[binary]" tzdata
+      - run: python -m pip install pytest 'numpy>=1.26,<2' requests feedparser python-dotenv "psycopg[binary]" tzdata
       - run: python -m compileall -q fintel_v6
       - run: python -m pytest -q tests_v6

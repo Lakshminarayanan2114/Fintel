@@ -54,8 +54,9 @@ def yahoo_quote(row):
     return observation(row['symbol'],m['regularMarketPrice'],'Yahoo Finance',
         datetime.fromtimestamp(t,timezone.utc).isoformat() if t else None)
 def economic(row):
-    ids=json.loads(os.getenv('ET_COMPANY_IDS','{}'))
-    endpoint=os.getenv('ET_COMPANY_URL','')
+    ids={'RELIANCE':'13215','TCS':'8345','INFY':'10960','HDFCBANK':'9195','ICICIBANK':'9194','TATASTEEL':'12902','SBIN':'11984','ITC':'13554','SUNPHARMA':'9134','BHARTIARTL':'2718'}
+    ids.update(json.loads(os.getenv('ET_COMPANY_IDS','{}')))
+    endpoint=os.getenv('ET_COMPANY_URL','https://marketservices.indiatimes.com/marketservices/company')
     if not endpoint or row['symbol'] not in ids: raise ValueError('ET mapping absent')
     r=requests.get(endpoint,params={'companyid':ids[row['symbol']],'companytype':'equity'},
         headers={'User-Agent':'Mozilla/5.0'},timeout=(2,3))

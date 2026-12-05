@@ -1,5 +1,5 @@
 """Search-first dashboard; only the selected page executes its queries."""
-import sys
+import sys,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pandas as pd
@@ -7,7 +7,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v6.common.db import query
-from fintel_v6.common.nse import subscribe
+from fintel_v6.common.nse import subscribe,renew
 from fintel_v6.common.settings import MODE,IST,now
 
 st.set_page_config(page_title='FinTel V6',layout='wide')
@@ -19,7 +19,7 @@ def registry(q):
     pat='%'+q.strip()+'%'
     return query("""SELECT symbol,name FROM securities WHERE listed AND (symbol ILIKE %s OR name ILIKE %s)
         ORDER BY (upper(symbol)=upper(%s)) DESC,nifty50 DESC,symbol LIMIT 25""",(pat,pat,q.strip()))
-@st.cache_data(ttl=2,show_spinner=False)
+@st.cache_data(ttl=2,show_spinner=False,max_entries=128)
 def cached(sql,args=()): return query(sql,args)
 def frame(rows): return pd.DataFrame(rows)
 def display_time(v):
@@ -43,9 +43,13 @@ try:
     symbol=st.session_state.symbol
 except Exception as exc:
     st.error('Registry/database unavailable: '+type(exc).__name__); st.stop()
+def keepalive():
+    if time.monotonic()-st.session_state.get('last_renew',-1e9)>120:
+        renew(symbol); st.session_state.last_renew=time.monotonic()
 page=st.radio('Navigation',['Dashboard','Analytics','Audit'],horizontal=True,label_visibility='collapsed')
 @st.fragment(run_every='2s')
 def overview():
+    keepalive()
     last=cached('SELECT * FROM latest_market WHERE symbol=%s',(symbol,))
     states=cached('SELECT kind,status,detail,updated_at FROM provider_status WHERE symbol=%s',(symbol,))
     ref=cached('SELECT * FROM reference_prices WHERE symbol=%s',(symbol,))
@@ -56,6 +60,12 @@ def overview():
     c[2].metric('Source',last[0]['source'] if last else 'Fetching')
     c[3].metric('Observed',display_time(last[0]['event_time']) if last else '—')
     if not last: st.info('Initial quote requested. Prices appear when a valid provider observation reaches Silver and serving.')
+    samples=frame(cached("""SELECT sample_at,price FROM market_samples WHERE symbol=%s
+        AND sample_at>=now()-interval '10 minutes' ORDER BY sample_at LIMIT 1200""",(symbol,)))
+    if not samples.empty:
+        chart=go.Figure(go.Scatter(x=pd.to_datetime(samples.sample_at,utc=True).dt.tz_convert(IST),y=samples.price,mode='lines+markers',name='Observed price',connectgaps=False))
+        chart.update_layout(height=260,template='plotly_white',margin=dict(l=15,r=15,t=10,b=15),uirevision=symbol)
+        st.plotly_chart(chart,use_container_width=True)
     if states: st.dataframe(frame(states),hide_index=True,use_container_width=True)
     news=cached("""SELECT headline,publisher,published_at,available_at,sentiment,round(score::numeric,3) AS score
         FROM news WHERE symbol=%s ORDER BY published_at DESC LIMIT 50""",(symbol,))
@@ -66,6 +76,7 @@ def overview():
     if alerts: st.dataframe(frame(alerts),hide_index=True,use_container_width=True)
 @st.fragment(run_every='3s')
 def analytics(period):
+    keepalive()
     st.subheader(symbol+' · Price and news sentiment')
     bars=frame(cached("""SELECT bar_end,close,volume,tick_count FROM market_bars WHERE symbol=%s
         AND bar_end>=now()-(%s * interval '1 hour') ORDER BY bar_end LIMIT 20000""",(symbol,period)))

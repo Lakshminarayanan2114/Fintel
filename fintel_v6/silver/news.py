@@ -25,7 +25,7 @@ def relevant(text,aliases):
             if len(value)>=3 and re.search(r'(?<!\w)'+re.escape(value)+r'(?!\w)',lower): return True
     return False
 def aware(t):
-    return t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+    return t.astimezone(timezone.utc)
 def start(s):
     path=DATA/'silver'/'news'; ensure(s,path,SCHEMA)
     ix=SemanticIndex(); ix.warm(); exact={}; qid=lineage('silver_news')
@@ -38,25 +38,30 @@ def start(s):
     history=(s.read.format('delta').load(str(path)).where((F.col('outcome')=='CANONICAL')&(F.col('published_at')>=F.lit(cutoff)))
              .orderBy(F.desc('published_at')).limit(ix.limit).collect())
     for r in reversed(history): remember(r.asDict())
-    aliases={}; last_alias=0
+    aliases={}; last_alias=0; last_prune=0
     if flag('FINBERT_PANDAS_UDF',True):
         # Warm an executor Python worker; runtime worker reuse is best-effort.
         s.createDataFrame([('Financial market warmup',)],['text']).select(classify('text')).collect()
     else: finbert(['Financial market warmup'])
     def process(batch,bid):
-        nonlocal aliases,last_alias
+        nonlocal aliases,last_alias,last_prune
         started=now(); perf=time.perf_counter(); counts=dict(exact_duplicates=0,semantic_duplicates=0,rejected_count=0)
         result=[]; candidates=[]; pending_hash={}; minilm_ms=0.; search_ms=0.; finbert_ms=0.
         try:
             existing=s.read.format('delta').load(str(path)).where((F.col('query_id')==qid)&(F.col('batch_id')==bid)).limit(1).collect()
-            if existing: return
+            if existing:
+                record('silver_news',qid,bid,started,perf,status='REPLAY_COMMITTED')
+                return
             if time.monotonic()-last_alias>60 or not aliases:
                 aliases={r['symbol']:r['aliases'] for r in query('SELECT symbol,aliases FROM securities WHERE listed')}
                 last_alias=time.monotonic()
-            ix.prune()
-            cutoff=now()-timedelta(hours=ix.hours)
-            for k in list(exact):
-                if exact[k]['published_at']<cutoff: del exact[k]
+            if ix.disabled.exists(): ix.enabled=False
+            if time.monotonic()-last_prune>300:
+                if ix.enabled: ix.prune()
+                cutoff=now()-timedelta(hours=ix.hours)
+                for k in list(exact):
+                    if exact[k]['published_at']<cutoff: del exact[k]
+                last_prune=time.monotonic()
             rows=batch.select('topic','partition','offset','raw_payload').collect()
             for raw in rows:
                 r=dict(topic=raw.topic,partition=raw.partition,offset=raw.offset,query_id=qid,batch_id=bid,control=False,historical=False)
@@ -137,7 +142,7 @@ def start(s):
                     .option('txnAppId',qid).option('txnVersion',bid).save(str(path)))
             for r in unique: remember(r)
             elapsed=(time.perf_counter()-perf)*1000
-            if unique and elapsed>SILVER_LIMIT_MS: ix.disable('full Silver batch exceeded 2000ms: %.1fms'%elapsed)
+            if any(not r.get('control') for r in result) and elapsed>=SILVER_LIMIT_MS: ix.disable('full Silver batch exceeded 2000ms: %.1fms'%elapsed)
             record('silver_news',qid,bid,started,perf,input_count=len(rows),output_count=len(result),canonical=len(unique),
                 minilm_ms=round(minilm_ms,1),cosine_ms=round(search_ms,1),finbert_ms=round(finbert_ms,1),
                 semantic_enabled=ix.enabled,spec_limit_ms=SILVER_LIMIT_MS,within_spec=elapsed<SILVER_LIMIT_MS,**counts)

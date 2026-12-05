@@ -41,15 +41,18 @@ def active():
     # selected symbols remain active for 30 minutes. No new Spark jobs.
     return query("""SELECT s.symbol,s.name,s.nifty50,t.requested_at
         FROM subscriptions t JOIN securities s USING(symbol)
-        WHERE s.listed AND t.active AND (t.pinned OR t.requested_at>now()-interval '30 minutes')
+        WHERE s.listed AND t.active AND (t.pinned OR t.lease_until>now())
         ORDER BY (t.requested_at>now()-interval '30 minutes' AND NOT t.pinned) DESC,
         t.requested_at DESC,s.symbol LIMIT %s""",(ACTIVE_LIMIT,))
 def subscribe(symbol):
     with connect() as c:
         row=c.execute('SELECT symbol FROM securities WHERE symbol=%s AND listed',(symbol,)).fetchone()
         if not row: raise ValueError('Unknown NSE security')
-        c.execute("""INSERT INTO subscriptions(symbol) VALUES(%s)
-           ON CONFLICT(symbol) DO UPDATE SET requested_at=now(),active=true""",(symbol,))
+        c.execute("""INSERT INTO subscriptions(symbol,lease_until) VALUES(%s,now()+interval '30 minutes')
+           ON CONFLICT(symbol) DO UPDATE SET requested_at=now(),lease_until=now()+interval '30 minutes',active=true""",(symbol,))
+def renew(symbol):
+    with connect() as c:
+        c.execute("UPDATE subscriptions SET lease_until=now()+interval '30 minutes' WHERE symbol=%s",(symbol,))
 if __name__=='__main__':
     from .settings import log_setup
     log_setup()

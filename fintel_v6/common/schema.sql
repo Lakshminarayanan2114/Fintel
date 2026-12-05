@@ -1,9 +1,13 @@
 CREATE TABLE IF NOT EXISTS securities(symbol text PRIMARY KEY, name text NOT NULL, isin text, nifty50 boolean NOT NULL DEFAULT false, listed boolean NOT NULL DEFAULT true, aliases text[] NOT NULL DEFAULT '{}', updated_at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS subscriptions(symbol text PRIMARY KEY REFERENCES securities(symbol), requested_at timestamptz NOT NULL DEFAULT now(), pinned boolean NOT NULL DEFAULT false, active boolean NOT NULL DEFAULT true);
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS lease_until timestamptz NOT NULL DEFAULT '-infinity';
 CREATE TABLE IF NOT EXISTS provider_status(symbol text REFERENCES securities(symbol), kind text NOT NULL, status text NOT NULL, detail text, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(symbol,kind));
 CREATE TABLE IF NOT EXISTS reference_prices(symbol text PRIMARY KEY, session_date date NOT NULL, open double precision NOT NULL, close double precision NOT NULL, fetched_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS latest_market(symbol text PRIMARY KEY, event_id text NOT NULL, event_time timestamptz NOT NULL, fetched_at timestamptz NOT NULL, price double precision NOT NULL, volume double precision, source text NOT NULL, mode text NOT NULL);
 CREATE TABLE IF NOT EXISTS market_bars(symbol text NOT NULL, bar_start timestamptz NOT NULL, bar_end timestamptz NOT NULL, open double precision NOT NULL, high double precision NOT NULL, low double precision NOT NULL, close double precision NOT NULL, tick_count bigint NOT NULL, volume double precision, PRIMARY KEY(symbol,bar_start));
+ALTER TABLE market_bars ADD COLUMN IF NOT EXISTS first_event_time timestamptz;
+ALTER TABLE market_bars ADD COLUMN IF NOT EXISTS last_event_time timestamptz;
+CREATE TABLE IF NOT EXISTS market_samples(symbol text NOT NULL, sample_at timestamptz NOT NULL, event_time timestamptz NOT NULL, price double precision NOT NULL, PRIMARY KEY(symbol,sample_at));
 CREATE TABLE IF NOT EXISTS news(article_id text NOT NULL, symbol text NOT NULL, headline text NOT NULL, publisher text, url text, published_at timestamptz NOT NULL, fetched_at timestamptz NOT NULL, available_at timestamptz NOT NULL, sentiment text NOT NULL, positive double precision, negative double precision, neutral double precision, score double precision, model text, dedup_status text NOT NULL, PRIMARY KEY(article_id,symbol));
 CREATE INDEX IF NOT EXISTS news_symbol_time ON news(symbol,published_at DESC);
 CREATE INDEX IF NOT EXISTS news_pub ON news(published_at DESC);

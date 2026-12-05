@@ -6,7 +6,7 @@ from .audit.log import loop,drain
 LOG=logging.getLogger(__name__)
 def main():
     log_setup(); stop=threading.Event()
-    for sig in (signal.SIGINT,signal.SIGTERM): signal.signal(sig,lambda *_:stop.set())
+    for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
     os.environ.setdefault('FINTEL_RUN_ID',uuid.uuid4().hex)
     run=os.environ['FINTEL_RUN_ID']
     subprocess.run([sys.executable,'-m','fintel_v6.common.infra'],cwd=ROOT,check=True)
