@@ -1,6 +1,6 @@
 """Foreground supervisor; starts all services using the active single venv."""
 import os,sys,time,signal,uuid,subprocess,threading,logging
-from .common.settings import ROOT,DATA,MODE,now,log_setup
+from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
 from .common.db import execute
 from .audit.log import loop,drain
 LOG=logging.getLogger(__name__)
@@ -14,6 +14,16 @@ def main():
     specs={'engine':['-m','fintel_v6.engine'],
            'news':['-m','fintel_v6.common.producer','news'],
            'stock':['-m','fintel_v6.common.producer','stock']}
+    preview_only=flag('V6_PREVIEW_ONLY')
+    replay_only=flag('V6_REPLAY_ONLY')
+    if preview_only and replay_only: raise ValueError('Choose only one diagnostic profile')
+    if preview_only:
+        specs.pop('engine')
+        LOG.warning('PREVIEW ONLY: Spark ETL is not running; Kafka events are retained')
+    if replay_only:
+        specs.pop('stock'); specs.pop('news')
+        LOG.warning('REPLAY ONLY: consume retained Kafka/Delta backlog; no new producer events')
+    failed=False
     if os.getenv('V6_SKIP_DASHBOARD','false').lower()!='true':
         specs['dashboard']=['-m','streamlit','run','fintel_v6/dashboard.py','--server.address','127.0.0.1','--server.port',os.getenv('STREAMLIT_PORT','8501'),'--server.headless','true']
     processes={}; retries={}; audit=threading.Thread(target=loop,args=(stop,),daemon=True); audit.start()
@@ -34,6 +44,9 @@ def main():
         while not stop.wait(1):
             for name,p in list(processes.items()):
                 if p.poll() is not None:
+                    if name=='engine':
+                        LOG.error('ENGINE EXIT %s; stopping pipeline instead of restart loop',p.returncode)
+                        failed=True; stop.set(); break
                     retry=retries.setdefault(name,time.monotonic()+5)
                     if time.monotonic()>=retry:
                         LOG.warning('RESTART %s previous exit=%s',name,p.returncode)
@@ -54,6 +67,7 @@ def main():
         audit.join(timeout=5)
         try:
             while drain(): pass
-            execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('STOPPED',run))
+            execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('FAILED' if failed else 'STOPPED',run))
         except Exception: LOG.exception('Final audit sync failed; spool retained')
+    if failed: raise SystemExit(1)
 if __name__=='__main__': main()

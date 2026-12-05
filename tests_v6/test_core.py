@@ -41,3 +41,12 @@ def test_expanded_news_domains():
         assert source_policy('https://'+domain+'.evil.test','https://news.google.com/rss/x','Publisher')=='unverified'
     assert source_policy('https://upstox.com','https://news.google.com/rss/x','Upstox')=='unverified'
     assert source_policy('https://www.reddit.com/x','https://news.google.com/rss/x','Reuters')=='blocked'
+
+
+def test_preview_news_is_source_and_relevance_screened():
+    from fintel_v6.common.preview import eligible_news
+    e=dict(headline='TCS reports profits',raw_text='',publisher='Reuters',publisher_url='https://reuters.com',url='https://news.google.com/rss/articles/x',published_at='2026-12-01T10:00:00+00:00',fetched_at='2026-12-01T10:01:00+00:00')
+    assert eligible_news(e,['TCS'])
+    assert not eligible_news(e,['RELIANCE'])
+    assert not eligible_news(dict(e,publisher_url='https://reddit.com'),['TCS'])
+    assert not eligible_news(dict(e,url='javascript:bad'),['TCS'])

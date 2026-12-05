@@ -36,3 +36,12 @@ def fetch(row):
             publisher=src.get('title',''),publisher_url=src.get('href',''),published_at=published,
             fetched_at=stamp.isoformat(),raw_entry=dict(e),control=False))
     return out
+
+def relevant(text,aliases):
+    lower=text.casefold()
+    for alias in aliases:
+        alias=alias.casefold().strip()
+        short=re.sub(r'\b(limited|ltd|ltd\.)\b','',alias).strip(' .')
+        for value in {alias,short}:
+            if len(value)>=3 and re.search(r'(?<!\w)'+re.escape(value)+r'(?!\w)',lower): return True
+    return False

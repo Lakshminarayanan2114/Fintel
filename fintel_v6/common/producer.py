@@ -5,6 +5,7 @@ from .nse import refresh,active
 from .providers import Simulator,reference,live_quote,stable
 from .news import fetch
 from .outbox import Outbox
+from .preview import Preview
 from .db import execute
 from ..audit.log import record
 LOG=logging.getLogger(__name__)
@@ -17,7 +18,7 @@ def fetch_stock(row):
         return live_quote(row)
     return reference(row['symbol'])
 def run(kind,stop):
-    out=Outbox(kind); sender=threading.Thread(target=out.send_loop,args=(stop,),daemon=True); sender.start()
+    out=Outbox(kind); preview=Preview(kind,stop); sender=threading.Thread(target=out.send_loop,args=(stop,),daemon=True); sender.start()
     topic=STOCK_TOPIC if kind=='stock' else NEWS_TOPIC
     # Separate reserved priority workers keep new searches out of NIFTY prefetch backlog.
     normal=concurrent.futures.ThreadPoolExecutor(max_workers=4)
@@ -42,7 +43,9 @@ def run(kind,stop):
                         event['publication_id']=stable(run_id,sym,seq[sym])
                         event['published_at']=t.isoformat()
                         events.append(event)
-                if events: out.put(topic,events)
+                if events:
+                    out.put(topic,events)
+                    preview.offer(events)
             except Exception:
                 LOG.exception('Ticker persistence failed')
                 stop.set()
@@ -75,6 +78,7 @@ def run(kind,stop):
                     result=future.result()
                     if kind=='news':
                         out.put(topic,result)
+                        preview.offer(result)
                         status(symbol,kind,'FETCHED',str(len(result))+' RSS entries')
                         record('provider_news','provider-news-'+symbol,int(time.time()*1000),started,perf,input_count=len(result),output_count=len(result))
                     elif LIVE:

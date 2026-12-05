@@ -22,3 +22,9 @@ CREATE OR REPLACE VIEW kafka_audit AS SELECT * FROM batch_audit WHERE stage LIKE
 CREATE OR REPLACE VIEW ticker_audit AS SELECT * FROM batch_audit WHERE stage IN ('bronze_stock','silver_stock','gold_stock','serving_stock');
 CREATE OR REPLACE VIEW news_audit AS SELECT * FROM batch_audit WHERE stage IN ('bronze_news','silver_news','gold_news','serving_news');
 CREATE OR REPLACE VIEW pipeline_audit AS SELECT * FROM batch_audit;
+
+-- Optional best-effort preview, explicitly separate from committed Silver/Gold.
+CREATE TABLE IF NOT EXISTS preview_market_samples(symbol text NOT NULL,sample_at timestamptz NOT NULL,event_time timestamptz NOT NULL,price double precision NOT NULL,source text NOT NULL,PRIMARY KEY(symbol,sample_at));
+CREATE INDEX IF NOT EXISTS preview_market_time ON preview_market_samples(sample_at);
+CREATE TABLE IF NOT EXISTS preview_news(article_id text NOT NULL,symbol text NOT NULL,headline text NOT NULL,publisher text,url text NOT NULL,published_at timestamptz NOT NULL,discovered_at timestamptz NOT NULL,PRIMARY KEY(article_id,symbol));
+CREATE INDEX IF NOT EXISTS preview_news_symbol_time ON preview_news(symbol,published_at DESC);

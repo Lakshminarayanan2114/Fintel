@@ -1,5 +1,5 @@
-import logging,signal,threading
-from .common.settings import log_setup
+import logging,signal,threading,subprocess
+from .common.settings import log_setup,flag
 from .common.spark import session
 from .bronze import job as bronze
 from .silver import stock,news
@@ -9,17 +9,24 @@ LOG=logging.getLogger(__name__)
 def main():
     log_setup(); stop=threading.Event()
     def install_handlers():
-        for sig in (signal.SIGTERM,signal.SIGINT):
+        for sig in (signal.SIGTERM,signal.SIGINT)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()):
             signal.signal(sig,lambda *_:stop.set())
     install_handlers()
-    s=session()
-    # SparkContext installs its own SIGINT handler during construction.
-    install_handlers()
+    # In fallback mode load the model before constructing the JVM.
+    if not flag('FINBERT_PANDAS_UDF',True):
+        LOG.info('PREWARM FinBERT in driver')
+        news.finbert(['Financial market warmup'])
+    if stop.is_set(): return
+    s=session(); install_handlers()
+    proc=getattr(s.sparkContext._gateway,'proc',None)
     listener=Progress(); s.streams.addListener(listener)
     queries=[]
     try:
+        LOG.info('PREPARE Silver news before starting streaming jobs')
+        start_news=news.prepare(s)
+        if stop.is_set(): return
         for start in (lambda: [bronze.start(s,'stock'),bronze.start(s,'news')],
-                      lambda: stock.start(s),lambda: [news.start(s)],
+                      lambda: stock.start(s),lambda: [start_news()],
                       lambda: gold.start(s),lambda: serving.all_queries(s)):
             if stop.is_set(): return
             queries.extend(start())
@@ -28,15 +35,25 @@ def main():
             for q in queries:
                 if not q.isActive:
                     raise RuntimeError('Streaming query stopped: '+q.name+' '+str(q.exception()))
+    except Exception:
+        LOG.error('Engine failure; JVM process return code: %s',proc.poll() if proc is not None else 'unknown')
+        raise
     finally:
-        try:
-            active=s.streams.active
-        except Exception:
-            active=[]
-            LOG.warning('Spark gateway unavailable during cleanup')
-        for q in reversed(active):
-            try: q.stop()
-            except Exception: LOG.exception('Query stop failed: %s',q.name)
-        try: s.stop()
-        except Exception: LOG.exception('Spark shutdown failed')
+        if proc is not None and proc.poll() is not None:
+            LOG.error('JVM already exited with code %s; skipping gateway cleanup',proc.returncode)
+        else:
+            try: active=s.streams.active
+            except Exception:
+                active=[]
+                LOG.warning('Spark gateway unavailable during cleanup')
+            for q in reversed(active):
+                try: q.stop()
+                except Exception:
+                    LOG.warning('Query stop failed; gateway may have exited')
+                    if proc is not None and proc.poll() is not None: break
+            if proc is None or proc.poll() is None:
+                try: s.stop()
+                except Exception: LOG.warning('Spark shutdown failed; gateway unavailable')
+            if proc is not None and proc.poll() is not None:
+                LOG.info('JVM process exit code: %s',proc.returncode)
 if __name__=='__main__': main()

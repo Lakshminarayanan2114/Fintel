@@ -4,7 +4,7 @@ from datetime import datetime,timedelta,timezone
 from pyspark.sql import functions as F,types as T
 from ..common.settings import DATA,MODE,now,parse_time,flag,SILVER_LIMIT_MS
 from ..common.spark import ensure,lineage
-from ..common.news import clean,source_policy
+from ..common.news import clean,source_policy,relevant
 from ..common.db import query
 from ..audit.log import record
 from .index import SemanticIndex
@@ -16,17 +16,9 @@ SCHEMA=T.StructType(
     +[T.StructField(k,T.TimestampType()) for k in ('published_at','fetched_at','silver_processed_at')]
     +[T.StructField(k,T.DoubleType()) for k in ('positive','negative','neutral','score','similarity')]
     +[T.StructField('embedding',T.ArrayType(T.FloatType())),T.StructField('control',T.BooleanType()),T.StructField('historical',T.BooleanType())])
-def relevant(text,aliases):
-    lower=text.casefold()
-    for alias in aliases:
-        alias=alias.casefold().strip()
-        short=re.sub(r'\b(limited|ltd|ltd\.)\b','',alias).strip(' .')
-        for value in {alias,short}:
-            if len(value)>=3 and re.search(r'(?<!\w)'+re.escape(value)+r'(?!\w)',lower): return True
-    return False
 def aware(t):
     return t.astimezone(timezone.utc)
-def start(s):
+def prepare(s):
     path=DATA/'silver'/'news'; ensure(s,path,SCHEMA)
     ix=SemanticIndex(); ix.warm(); exact={}; qid=lineage('silver_news')
     cutoff=now()-timedelta(hours=ix.hours)
@@ -45,7 +37,7 @@ def start(s):
     aliases={}; last_alias=0; last_prune=0
     if flag('FINBERT_PANDAS_UDF',True):
         # Warm an executor Python worker; runtime worker reuse is best-effort.
-        s.createDataFrame([('Financial market warmup',)],['text']).select(classify('text')).collect()
+        s.createDataFrame([('Financial market warmup',)],['text']).coalesce(1).select(classify('text')).collect()
     else: finbert(['Financial market warmup'])
     def process(batch,bid):
         nonlocal aliases,last_alias,last_prune,last_committed
@@ -153,7 +145,12 @@ def start(s):
         except Exception as exc:
             record('silver_news',qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
             raise
-    return (s.readStream.format('delta').option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','4'))).load(str(DATA/'bronze'/'news'))
-        .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
-        .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
-        .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())
+    def launch():
+        return (s.readStream.format('delta').option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','4'))).load(str(DATA/'bronze'/'news'))
+            .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
+            .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
+            .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())
+    return launch
+
+def start(s):
+    return prepare(s)()
