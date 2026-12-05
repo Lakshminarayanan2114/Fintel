@@ -1,5 +1,5 @@
 {
-  "name": "FinTel V5",
+  "name": "FinTel V6 Codespaces",
   "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
   "features": {
     "ghcr.io/devcontainers/features/docker-in-docker:2": {},
@@ -12,19 +12,18 @@
   ],
   "portsAttributes": {
     "8501": {
-      "label": "FinTel V5 dashboard",
+      "label": "FinTel V6 dashboard",
       "onAutoForward": "notify",
       "visibility": "private"
     }
   },
-  "postCreateCommand": "bash scripts/setup-v5.sh",
   "customizations": {
     "vscode": {
       "extensions": [
         "ms-python.python"
       ],
       "settings": {
-        "python.defaultInterpreterPath": "${workspaceFolder}/.venv-v5/bin/python"
+        "python.defaultInterpreterPath": "${workspaceFolder}/.venv-v6/bin/python"
       }
     }
   }
