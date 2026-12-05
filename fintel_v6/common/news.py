@@ -5,7 +5,7 @@ import requests,feedparser
 from .settings import now
 from .providers import stable
 BLOCKED=('facebook.com','instagram.com','tiktok.com','reddit.com','quora.com','x.com','twitter.com','youtube.com','threads.net','telegram.me','t.me')
-TRUSTED=('reuters.com','bloomberg.com','moneycontrol.com','economictimes.indiatimes.com','business-standard.com','cnbctv18.com','livemint.com','thehindubusinessline.com','nseindia.com','sebi.gov.in','financialexpress.com','ndtvprofit.com')
+TRUSTED=('reuters.com','bloomberg.com','moneycontrol.com','economictimes.indiatimes.com','business-standard.com','cnbctv18.com','livemint.com','thehindubusinessline.com','nseindia.com','sebi.gov.in','financialexpress.com','ndtvprofit.com','newsable.asianetnews.com','indiashippingnews.com','psuwatch.com','lokmattimes.com','timesofindia.indiatimes.com','timesofindia.com')
 def matches_domain(host,domains):
     return any(host==d or host.endswith('.'+d) for d in domains)
 def host(url):

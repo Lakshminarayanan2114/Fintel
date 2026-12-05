@@ -65,15 +65,15 @@ def overview():
     if not samples.empty:
         chart=go.Figure(go.Scatter(x=pd.to_datetime(samples.sample_at,utc=True).dt.tz_convert(IST),y=samples.price,mode='lines+markers',name='Observed price',connectgaps=False))
         chart.update_layout(height=260,template='plotly_white',margin=dict(l=15,r=15,t=10,b=15),uirevision=symbol)
-        st.plotly_chart(chart,use_container_width=True)
-    if states: st.dataframe(frame(states),hide_index=True,use_container_width=True)
+        st.plotly_chart(chart,width='stretch')
+    if states: st.dataframe(frame(states),hide_index=True,width='stretch')
     news=cached("""SELECT headline,publisher,published_at,available_at,sentiment,round(score::numeric,3) AS score
         FROM news WHERE symbol=%s ORDER BY published_at DESC LIMIT 50""",(symbol,))
     if not news: st.info('No classified trusted articles yet. Discovery and NLP run independently.')
-    else: st.dataframe(frame(news),hide_index=True,use_container_width=True)
+    else: st.dataframe(frame(news),hide_index=True,width='stretch')
     alerts=cached('SELECT created_at,score,price,price_time,status FROM alerts WHERE symbol=%s ORDER BY created_at DESC LIMIT 20',(symbol,))
     st.subheader('Preliminary informational alerts')
-    if alerts: st.dataframe(frame(alerts),hide_index=True,use_container_width=True)
+    if alerts: st.dataframe(frame(alerts),hide_index=True,width='stretch')
 @st.fragment(run_every='3s')
 def analytics(period):
     keepalive()
@@ -92,13 +92,13 @@ def analytics(period):
             mode='markers',name='Published news',marker=dict(color=colors,size=9)),row=2,col=1)
     fig.update_layout(height=500,template='plotly_white',uirevision=symbol+str(period),margin=dict(l=15,r=15,t=20,b=15))
     fig.update_yaxes(title='Price (INR)',row=1,col=1); fig.update_yaxes(title='Sentiment',range=[-1,1],row=2,col=1)
-    st.plotly_chart(fig,use_container_width=True)
+    st.plotly_chart(fig,width='stretch')
     if MODE=='sim': st.caption('Simulated movements and actual news are not evidence of real price impact.')
     st.subheader('Finalized 5-minute Gold windows')
     joined=cached("""SELECT s.window_start,s.window_end,s.close,s.tick_count,s.volume,s.volatility,
         coalesce(j.news_count,0) AS news_count,j.avg_sentiment,j.price_change_pct FROM gold_stock s LEFT JOIN gold_join j
         USING(symbol,window_start) WHERE s.symbol=%s ORDER BY s.window_start DESC LIMIT 200""",(symbol,))
-    if joined: st.dataframe(frame(joined),hide_index=True,use_container_width=True)
+    if joined: st.dataframe(frame(joined),hide_index=True,width='stretch')
     else: st.info('Watermarked results become available after event-time progress.')
 @st.fragment(run_every='5s')
 def audit():
@@ -108,11 +108,11 @@ def audit():
         count(*) FILTER(WHERE duration_ms>=2000) AS over_2s
         FROM batch_audit WHERE completed_at>=now()-interval '1 hour' GROUP BY stage ORDER BY stage""")
     st.subheader('Stage latency · last hour')
-    st.dataframe(frame(rows),hide_index=True,use_container_width=True)
+    st.dataframe(frame(rows),hide_index=True,width='stretch')
     st.subheader('Committed and failed attempts')
     st.dataframe(frame(cached("""SELECT audit_id,run_id,batch_id,stage,status,input_count,output_count,exact_duplicates,
         semantic_duplicates,rejected_count,late_records,watermark_dropped,started_at,completed_at,duration_ms,details
-        FROM batch_audit ORDER BY audit_id DESC LIMIT 200""")),hide_index=True,use_container_width=True)
+        FROM batch_audit ORDER BY audit_id DESC LIMIT 200""")),hide_index=True,width='stretch')
 try:
     if page=='Dashboard': overview()
     elif page=='Analytics':

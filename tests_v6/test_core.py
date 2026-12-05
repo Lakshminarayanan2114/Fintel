@@ -33,3 +33,11 @@ def test_exact_cosine():
     found,score=ix.match('TCS',np.array([1.,0.],dtype='float32'),'TCS investment 500 crore',t)
     assert found['article_id']=='old' and score>.99
     assert ix.match('TCS',np.array([1.,0.],dtype='float32'),'TCS cancels 700 crore',t)[0] is None
+
+
+def test_expanded_news_domains():
+    for domain in ('newsable.asianetnews.com','indiashippingnews.com','psuwatch.com','lokmattimes.com','timesofindia.indiatimes.com'):
+        assert source_policy('https://'+domain,'https://news.google.com/rss/x','Publisher')=='trusted'
+        assert source_policy('https://'+domain+'.evil.test','https://news.google.com/rss/x','Publisher')=='unverified'
+    assert source_policy('https://upstox.com','https://news.google.com/rss/x','Upstox')=='unverified'
+    assert source_policy('https://www.reddit.com/x','https://news.google.com/rss/x','Reuters')=='blocked'

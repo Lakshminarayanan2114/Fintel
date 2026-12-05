@@ -9,6 +9,7 @@ def session():
         .config('spark.driver.memory',os.getenv('SPARK_DRIVER_MEMORY','3g'))
         .config('spark.sql.session.timeZone','UTC')
         .config('spark.sql.shuffle.partitions',os.getenv('SPARK_SHUFFLE_PARTITIONS','4'))
+        .config('spark.databricks.delta.snapshotPartitions',os.getenv('DELTA_SNAPSHOT_PARTITIONS','2'))
         .config('spark.sql.extensions','io.delta.sql.DeltaSparkSessionExtension')
         .config('spark.sql.catalog.spark_catalog','org.apache.spark.sql.delta.catalog.DeltaCatalog')
         .config('spark.python.worker.reuse','true')

@@ -6,3 +6,7 @@
 .fintel-v6/
 __pycache__/
 .pytest_cache/
+
+# Local environment backups may contain credentials.
+.env.v6.*
+!.env.v6.example

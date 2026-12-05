@@ -20,6 +20,7 @@ def main():
     def launch(name):
         kw={}
         if os.name=='nt': kw['creationflags']=subprocess.CREATE_NEW_PROCESS_GROUP
+        else: kw['start_new_session']=True # Ctrl+C goes only to supervisor
         p=subprocess.Popen([sys.executable,*specs[name]],cwd=ROOT,**kw)
         processes[name]=p; LOG.info('START %s pid=%d',name,p.pid)
     def terminate(p):
@@ -43,7 +44,13 @@ def main():
             if not p: continue
             terminate(p)
             try: p.wait(timeout=60 if name=='engine' else 20)
-            except subprocess.TimeoutExpired: p.kill(); p.wait()
+            except subprocess.TimeoutExpired:
+                LOG.warning('Graceful stop timed out: %s',name)
+                if os.name=='nt': p.kill()
+                else:
+                    try: os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError: pass
+                p.wait()
         audit.join(timeout=5)
         try:
             while drain(): pass

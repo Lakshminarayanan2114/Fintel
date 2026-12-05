@@ -38,18 +38,21 @@ def start(s):
     history=(s.read.format('delta').load(str(path)).where((F.col('outcome')=='CANONICAL')&(F.col('published_at')>=F.lit(cutoff)))
              .orderBy(F.desc('published_at')).limit(ix.limit).collect())
     for r in reversed(history): remember(r.asDict())
+    # Recover the committed high-water batch from the authoritative Delta ledger once.
+    # One writer per checkpoint; txnAppId/txnVersion still protects Delta writes.
+    committed=s.read.format('delta').load(str(path)).where(F.col('query_id')==qid).agg(F.max('batch_id').alias('max_batch')).first().max_batch
+    last_committed=-1 if committed is None else int(committed)
     aliases={}; last_alias=0; last_prune=0
     if flag('FINBERT_PANDAS_UDF',True):
         # Warm an executor Python worker; runtime worker reuse is best-effort.
         s.createDataFrame([('Financial market warmup',)],['text']).select(classify('text')).collect()
     else: finbert(['Financial market warmup'])
     def process(batch,bid):
-        nonlocal aliases,last_alias,last_prune
+        nonlocal aliases,last_alias,last_prune,last_committed
         started=now(); perf=time.perf_counter(); counts=dict(exact_duplicates=0,semantic_duplicates=0,rejected_count=0)
         result=[]; candidates=[]; pending_hash={}; minilm_ms=0.; search_ms=0.; finbert_ms=0.
         try:
-            existing=s.read.format('delta').load(str(path)).where((F.col('query_id')==qid)&(F.col('batch_id')==bid)).limit(1).collect()
-            if existing:
+            if bid<=last_committed:
                 record('silver_news',qid,bid,started,perf,status='REPLAY_COMMITTED')
                 return
             if time.monotonic()-last_alias>60 or not aliases:
@@ -140,6 +143,7 @@ def start(s):
             if result:
                 (s.createDataFrame(result,SCHEMA).coalesce(1).write.format('delta').mode('append')
                     .option('txnAppId',qid).option('txnVersion',bid).save(str(path)))
+                last_committed=bid
             for r in unique: remember(r)
             elapsed=(time.perf_counter()-perf)*1000
             if any(not r.get('control') for r in result) and elapsed>=SILVER_LIMIT_MS: ix.disable('full Silver batch exceeded 2000ms: %.1fms'%elapsed)
@@ -149,7 +153,7 @@ def start(s):
         except Exception as exc:
             record('silver_news',qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
             raise
-    return (s.readStream.format('delta').option('maxFilesPerTrigger',1).load(str(DATA/'bronze'/'news'))
+    return (s.readStream.format('delta').option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','4'))).load(str(DATA/'bronze'/'news'))
         .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
         .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
         .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())
