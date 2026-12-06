@@ -61,10 +61,16 @@ CREATE OR REPLACE VIEW verified_news AS
            p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source
     FROM news n JOIN news_publications p USING(symbol,article_id)
     WHERE p.timestamp_source='PUBLISHER_VERIFIED' AND n.published_at=p.publisher_published_at;
+CREATE TABLE IF NOT EXISTS news_silver_commits(
+    symbol text NOT NULL, article_id text NOT NULL, projected_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(symbol,article_id)
+);
 CREATE OR REPLACE VIEW classified_news AS
     SELECT n.*,p.original_url,p.rss_published_at,p.publisher_published_at,p.publisher_modified_at,
-           p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source
+           p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source,
+           sc.projected_at AS silver_projected_at
     FROM news n JOIN news_publications p USING(symbol,article_id)
+    LEFT JOIN news_silver_commits sc USING(symbol,article_id)
     WHERE n.published_at=coalesce(p.publisher_published_at,p.rss_published_at);
 CREATE TABLE IF NOT EXISTS news_verification_epoch(
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), started_at timestamptz NOT NULL DEFAULT now()
