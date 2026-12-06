@@ -93,7 +93,7 @@ try:
     assert before_news['ticks']==10 and before_news['return_pct'] is not None
     assert before_news['articles']==0 and before_news['mean_sentiment'] is None
     print('PASS provisional price movement without sentiment',flush=True)
-    wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark'<>'1970-01-01T00:00:00.000Z'")>0)
+    wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark' NOT IN ('1970-01-01T00:00:00.000Z','1970-01-01 05:30:00 IST')")>0)
     t=base+timedelta(minutes=1)
     article=dict(kind='news',symbol='TESTFIN',article_id='ci-late-article',headline='Test Finance reports strong quarterly profits',raw_text='Test Finance profits rose strongly',publisher='Reuters',publisher_url='https://www.reuters.com',url='https://www.reuters.com/',published_at=t.isoformat(),fetched_at=(t+timedelta(minutes=4)).isoformat(),control=False)
     if flag('V6_FIXTURE_NEGATIVE'):
@@ -102,11 +102,16 @@ try:
     send(NEWS_TOPIC,article)
     article.update(original_url='https://www.reuters.com/fixture',publisher_published_at=t.isoformat(),
                    verified_at=now().isoformat(),news_category='Financial results',delivery_variant='publisher_verified')
+    if flag('V6_RSS_DIRECT'):
+        article.update(delivery_variant='rss_reported')
     outbox=Outbox('news')
     outbox.put(NEWS_TOPIC,[article],urgent=[article])
     wait_for('priority classification served before Kafka ingestion',lambda:count(
         "SELECT count(*) AS n FROM news WHERE article_id='ci-late-article' AND sentiment IN ('positive','neutral','negative')")==1)
     assert count("SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article' AND source IS NULL")==1
+    if flag('V6_RSS_DIRECT'):
+        assert count("SELECT count(*) AS n FROM news_publications WHERE article_id='ci-late-article' AND timestamp_source='RSS_REPORTED' AND verified_at IS NULL")==1
+        print('PASS direct RSS classification with honest timestamp provenance',flush=True)
     if flag('SEMANTIC_ENABLED',False):
         assert count("""SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article'
                      AND cardinality(embedding)=384 AND model='ProsusAI/finbert'""")==1
