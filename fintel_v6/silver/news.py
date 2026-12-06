@@ -188,8 +188,9 @@ def prepare(s, stop=None):
             raise
 
     def launch():
-        return (s.readStream.format('delta').option('maxFilesPerTrigger', int(os.getenv('NEWS_MAX_FILES', '2')))
-                .load(str(DATA / 'bronze' / 'news')).writeStream.queryName('silver_news')
+        from .committed_files import reader
+        return (reader(s, 'news', int(os.getenv('NEWS_MAX_FILES', '2')))
+                .writeStream.queryName('silver_news')
                 .foreachBatch(process).outputMode('append')
                 .option('checkpointLocation', str(DATA / 'checkpoints' / 'silver_news'))
                 .trigger(processingTime=os.getenv('TRIGGER_SECONDS', '1') + ' seconds').start())
