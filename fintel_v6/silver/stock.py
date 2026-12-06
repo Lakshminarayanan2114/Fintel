@@ -37,7 +37,8 @@ def arrow_sink(frame, path):
             query_id = json.loads((checkpoint / 'metadata').read_text())['id']
         started, timer = now(), time.perf_counter()
         # Always exhaust the stateful Spark plan, including on replay.
-        rows = arrow.Table.from_batches(batch._collect_as_arrow(), schema=schema)
+        with scheduler_pool(batch.sparkSession,'stock_path'):
+            rows = arrow.Table.from_batches(batch._collect_as_arrow(), schema=schema)
         if not rows.num_rows:
             return
         collected = time.perf_counter()
