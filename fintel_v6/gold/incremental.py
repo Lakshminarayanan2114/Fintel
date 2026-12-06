@@ -117,7 +117,7 @@ def run_source(kind, source, stop):
                 bars=serving.aggregate_stock_bars(rows)
                 n=serving.stock(c,bars)
                 selected=set(serving.leased_symbols(c))
-                quotes,samples=serving.stock_quote_rows(source,file,selected,started-timedelta(minutes=8))
+                quotes,samples=serving.quote_rows_from_records(rows,selected,started-timedelta(minutes=8))
                 with c.cursor() as cur:
                     serving.write_latest(cur,quotes)
                     serving.write_samples(cur,samples)
