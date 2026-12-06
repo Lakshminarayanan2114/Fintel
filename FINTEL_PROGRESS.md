@@ -53,3 +53,10 @@ Extended `scripts/smoke-v6.py` to exercise the existing provisional query and co
 Replay and 30 unit tests exited 0. No commit. Live full-load provisional latency remains unverified, and the provisional price view uses current materialized bars. Next, measure provisional and finalized latency separately during the sustained acceptance run. [Evidence](/home/vscode/fintel-logs/task04-20261206)
 
 Resumed one four-slot simulation (supervisor PID 147951). Streamlit returned HTTP 200, Kafka and PostgreSQL were up on loopback, and 50/50 Nifty equities had prices under 60 s old. Chromium showed the VOLTAS preview in 5.98 s and the first processed price in 58.07 s during restart recovery. Preview updates had a 1.38 s median gap with no sampled chart disappearance. VOLTAS and RELIANCE processed prices matched Silver. [Final checks](/home/vscode/fintel-logs/task04-20261206)
+
+
+## Task 02/03/05 — Optimized presentation candidate · PARTIAL
+
+Baseline preserved at 8193ed5. Added opt-in transactional Arrow Bronze stock writes, single-pass Arrow serving bars with the existing SQL commit guard, thread-pool limits in the complete launcher, launch-time market mode selection, and commit-time Silver freshness metrics. Added raw-offset/payload replay and minute-bar regression tests. The benchmark now reports strict nonempty-trigger and commit-age gates, actual canonical/FinBERT activity, throughput and all-symbol freshness. Existing Gold window/join, watermark, producer cadence, checkpoints and audits remain in place.
+
+GitHub source updates are pushed. Runtime compilation, regression tests, isolated replay, checkpoint-switching and full-load measurements are **not yet executed** on this candidate. Use the updated DEMO_RUNBOOK.md. Do not claim the <2 s SLA from code inspection or the historical isolated results.
