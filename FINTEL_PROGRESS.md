@@ -60,3 +60,10 @@ Resumed one four-slot simulation (supervisor PID 147951). Streamlit returned HTT
 Baseline preserved at 8193ed5. Added opt-in transactional Arrow Bronze stock writes, single-pass Arrow serving bars with the existing SQL commit guard, thread-pool limits in the complete launcher, launch-time market mode selection, and commit-time Silver freshness metrics. Added raw-offset/payload replay and minute-bar regression tests. The benchmark now reports strict nonempty-trigger and commit-age gates, actual canonical/FinBERT activity, throughput and all-symbol freshness. Existing Gold window/join, watermark, producer cadence, checkpoints and audits remain in place.
 
 GitHub source updates are pushed. Runtime compilation, regression tests, isolated replay, checkpoint-switching and full-load measurements are **not yet executed** on this candidate. Use the updated DEMO_RUNBOOK.md. Do not claim the <2 s SLA from code inspection or the historical isolated results.
+
+
+## Task 02/05 — Six-query hybrid candidate · PARTIAL
+
+Added Python Kafka-to-Bronze workers with fsynced pending offset manifests and Delta application transaction recovery; added incremental committed-Delta serving workers with PostgreSQL transaction guards. PySpark Silver and stateful Gold are unchanged. Hybrid mode is opt-in (V6_HYBRID=true). Old Spark Bronze and serving checkpoints remain on disk but become stale after hybrid ownership begins; do not switch back on the same data without reverse migration. Run read-only hybrid_preflight and isolated replay before migrating existing data. Stock serving migration refuses partial source versions or unacknowledged SQL commits. New regression tests cover Bronze migration and pending manifest recovery.
+
+Source pushed; compilation, unit tests, isolated integration, actual checkpoint migration and sustained latency are not yet verified. Strict per-batch <2 s and Gold matched output remain acceptance gates, not claims. Use the existing four-core machine with original shuffle partitions.
