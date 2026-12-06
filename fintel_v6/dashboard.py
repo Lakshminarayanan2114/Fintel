@@ -267,17 +267,17 @@ def analytics(hours):
     if not series.empty:
         end=series.event_time.max().tz_localize(None)
         start=end-pd.Timedelta(hours=hours)
-        fig.update_xaxes(range=[start,end],rangeslider=dict(visible=True,thickness=.09))
-    fig.update_layout(dragmode='pan',legend=dict(orientation='h',y=1.08,x=0))
+        fig.update_xaxes(range=[start,end],rangeslider=dict(visible=False))
+    fig.update_layout(dragmode='zoom',legend=dict(orientation='h',y=1.08,x=0))
     left,right=st.columns([7,3],gap='small')
     with left:
         with st.container(border=True):
             st.markdown('**'+symbol+' · Stock price and news events**')
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
-            if not series.empty: st.plotly_chart(chart_style(fig,420,symbol+str(hours)+event_mode),width='stretch',key='price-news',config={'scrollZoom':True,'displaylogo':False})
+            if not series.empty: st.plotly_chart(chart_style(fig,340,symbol+str(hours)+event_mode),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False})
             else: st.caption('Waiting for processed stock observations.')
             st.caption('Gold: 5m / 1m slide / 10m watermark · Recent minute prices are provisional')
-            st.caption('Drag or use the history slider · '+str(sum(r['marker_price'] is not None for r in articles))+' matched news events · Dots positioned on chart line')
+            st.caption(str(sum(r['marker_price'] is not None for r in articles))+' matched news events')
     with right:
         html(news_panel(news,'Latest news timeline'))
         if not news:
