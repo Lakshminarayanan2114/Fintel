@@ -86,6 +86,11 @@ def discovery_status(event,aliases):
         if parse_time(event['published_at'])>parse_time(event['fetched_at'])+timedelta(minutes=1): return None
         policy=source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')
         if policy=='blocked': return None
+        if re.search(r'\bshare price\s*[-–—]\s*(?:upstox|groww|moneycontrol)\s*
+        if not relevant(clean(event.get('headline'))+' '+clean(event.get('raw_text')),aliases): return None
+        return 'TRUSTED_PENDING' if policy=='trusted' else 'UNVERIFIED_SOURCE'
+    except (ValueError,TypeError,KeyError,AttributeError): return None
+,clean(event.get('headline')),re.I): return None
         if not relevant(clean(event.get('headline'))+' '+clean(event.get('raw_text')),aliases): return None
         return 'TRUSTED_PENDING' if policy=='trusted' else 'UNVERIFIED_SOURCE'
     except (ValueError,TypeError,KeyError,AttributeError): return None

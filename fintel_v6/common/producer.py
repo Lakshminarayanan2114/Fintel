@@ -101,9 +101,9 @@ def run(kind,stop):
                     record('provider_'+kind,'provider-'+kind+'-'+symbol,int(time.time()*1000),started,perf,status='FAILED',error=type(exc).__name__)
             interval=NEWS_INTERVAL if kind=='news' else float(os.getenv('LIVE_POLL_SECONDS','10')) if LIVE else 86400
             # Cap queued fetches: prioritize new requests over scheduled refresh.
-            for row in sorted(rows,key=lambda r:(r['lease_until']>now(),r['requested_at']),reverse=True):
+            for row in sorted(rows,key=lambda r:(r['leased'],r['requested_at']),reverse=True):
                 sym=row['symbol']; request=row['requested_at']
-                urgent=(sym in seen_request and request>seen_request[sym]) or (not row['nifty50'] and sym not in seen_request) or (sym not in seen_request and row['lease_until']>now())
+                urgent=(sym in seen_request and request>seen_request[sym]) or (not row['nifty50'] and sym not in seen_request) or (sym not in seen_request and row['leased'])
                 if sym in jobs or (not urgent and mono-last.get(sym,-1e9)<interval): continue
                 if kind=='stock' and not LIVE and sym in cache: continue
                 if not urgent and sum(not j[4] for j in jobs.values())>=4: continue

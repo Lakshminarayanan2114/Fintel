@@ -15,6 +15,7 @@ def session():
         .config('spark.python.worker.reuse','true')
         .config('spark.sql.execution.arrow.pyspark.enabled','true')
         .config('spark.ui.enabled','false')
+        .config('spark.sql.streaming.stopTimeout','30000')
         .config('spark.ui.retainedJobs','50')
         .config('spark.ui.retainedStages','100')
         .config('spark.sql.ui.retainedExecutions','50')

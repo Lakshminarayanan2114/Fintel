@@ -8,7 +8,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v6.common.db import query
 from fintel_v6.common.nse import subscribe,renew
-from fintel_v6.common.settings import MODE,IST,now,flag
+from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
 
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
 st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
@@ -81,7 +81,7 @@ page=st.radio('Navigation',['Dashboard','Analytics','Audit'],horizontal=True,lab
 def overview():
     keepalive(); status_line()
     summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now())),
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
         recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
         SELECT (SELECT count(*) FROM active) AS companies,
         (SELECT count(DISTINCT p.symbol) FROM preview_market_samples p JOIN active a USING(symbol) WHERE p.sample_at>=now()-interval '30 seconds') AS fresh,
@@ -105,7 +105,7 @@ def overview():
         st.caption('Incoming observation: '+fmt(current.event_time.to_pydatetime())+' · Producer sample, not Gold')
         requested=st.session_state.get('search_started')
         if requested and current.event_time.to_pydatetime()>=requested:
-            first=cached('SELECT min(sample_at) AS t FROM preview_market_samples WHERE symbol=%s AND event_time>=%s',(symbol,requested))[0]['t']
+            first=cached('SELECT min(event_time) AS t FROM preview_market_samples WHERE symbol=%s AND event_time>=%s',(symbol,requested))[0]['t']
             if first: st.caption(f'First retained incoming sample after search: {max(0,(first-requested).total_seconds()):.1f}s (sample time, not browser delivery)')
     if last is not None: st.caption('Last processed observation: '+fmt(last.event_time.to_pydatetime()))
     if not live.empty or not processed.empty:
@@ -120,7 +120,7 @@ def overview():
     else: st.info('Awaiting a provider observation for this company.')
     st.subheader('Company and news overview')
     table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now())),
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
         counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
         count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
         FROM news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
@@ -213,7 +213,7 @@ def audit():
 try:
     if page=='Dashboard': overview()
     elif page=='Analytics':
-        hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=2)
+        hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=3)
         analytics(hours)
     else: audit()
 except Exception as exc:
