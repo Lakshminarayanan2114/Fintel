@@ -213,7 +213,8 @@ def analytics(hours):
     articles=cached("""SELECT n.headline,n.url,n.sentiment,n.score,n.published_at,n.available_at,n.timestamp_source,
       n.silver_projected_at,
       p.price AS ref_price,p.event_time AS ref_time,
-      100*(p5.price/nullif(p.price,0)-1) AS ret5,100*(p15.price/nullif(p.price,0)-1) AS ret15
+      100*(p5.price/nullif(p.price,0)-1) AS ret5,
+      gw.window_start AS gold_window_start,gw.window_end AS gold_window_end,gw.integrated AS gold_integrated
       FROM classified_news n
       LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples WHERE symbol=n.symbol
           AND sample_at BETWEEN date_trunc('second',n.published_at-interval '3 minutes') AND n.published_at
@@ -221,9 +222,13 @@ def analytics(hours):
       LEFT JOIN LATERAL(SELECT price FROM market_samples WHERE symbol=n.symbol
           AND sample_at BETWEEN date_trunc('second',n.published_at+interval '5 minutes') AND n.published_at+interval '5 minutes 10 seconds'
           AND event_time BETWEEN n.published_at+interval '5 minutes' AND n.published_at+interval '5 minutes 10 seconds' ORDER BY sample_at LIMIT 1)p5 ON true
-      LEFT JOIN LATERAL(SELECT price FROM market_samples WHERE symbol=n.symbol
-          AND sample_at BETWEEN date_trunc('second',n.published_at+interval '15 minutes') AND n.published_at+interval '15 minutes 10 seconds'
-          AND event_time BETWEEN n.published_at+interval '15 minutes' AND n.published_at+interval '15 minutes 10 seconds' ORDER BY sample_at LIMIT 1)p15 ON true
+      LEFT JOIN LATERAL(SELECT g.window_start,g.window_end,
+          EXISTS(SELECT 1 FROM gold_join j WHERE j.symbol=g.symbol
+            AND j.window_start=g.window_start AND j.window_end=g.window_end) AS integrated
+          FROM gold_stock g WHERE g.symbol=n.symbol
+          AND g.window_end>n.published_at AND g.window_end<=n.published_at+interval '5 minutes'
+          AND g.window_start<=n.published_at
+          ORDER BY integrated DESC,g.window_end ASC LIMIT 1)gw ON true
       WHERE n.symbol=%s AND n.silver_projected_at IS NOT NULL
       AND (n.published_at>=now()-interval '30 days' OR n.available_at>=now()-interval '30 days')
       ORDER BY n.available_at DESC LIMIT 1000""",(symbol,))
@@ -293,9 +298,7 @@ def analytics(hours):
             else: st.caption('Waiting for processed stock observations.')
             st.caption('Gold: 5m / 1m slide / 10m watermark · Recent processed prices are provisional')
             if not series.empty:
-                age=(pd.Timestamp(now())-series.event_time.max()).total_seconds()
                 st.caption('Latest observation: '+fmt(series.event_time.max()))
-                if age>10: st.warning(f'Price feed stale · {age:.0f}s since last observation')
             st.caption(str(sum(r['marker_price'] is not None for r in articles))+' publication-time news matches')
     with right:
         html(news_panel(news,'Latest news timeline'))
@@ -308,9 +311,9 @@ def analytics(hours):
     search_mark('price_chart',not series.empty or not provisional_series.empty)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
-    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','15m ret %','Published (IST)'],
+    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','Finalized Gold window (IST)','Published (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
-          num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles if r['published_at']>=now()-pd.Timedelta(hours=hours)],300)+
+          num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else 'Not finalized / no match'),cell(fmt(r['published_at']))] for r in articles if r['published_at']>=now()-pd.Timedelta(hours=hours)],300)+
         
         
         '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
