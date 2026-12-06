@@ -68,7 +68,7 @@ def fmt(v):
 def price(v):
     return f'₹{v:,.4f}' if v is not None else '—'
 def chart_style(fig,h,key):
-    fig.update_layout(height=h,template='plotly_white',uirevision=key,margin=dict(l=12,r=12,t=15,b=20),hovermode='x unified')
+    fig.update_layout(height=h,template='plotly_white',uirevision=key,margin=dict(l=12,r=12,t=15,b=20),hovermode='closest',hoverdistance=12,hoverlabel=dict(font_size=11,align='left'))
     return fig
 
 symbol=None
@@ -268,14 +268,40 @@ def analytics(hours):
                     fraction=(at-l.event_time).total_seconds()/span if span else 0
                     # Visual interpolation on the displayed line, not a measured trade price.
                     r['marker_price']=float(l.price)+(float(u.price)-float(l.price))*fraction
-    for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
-        matches=[r for r in articles if r['sentiment']==label and r['marker_price'] is not None]
-        fig.add_trace(go.Scatter(x=[r[event_field].astimezone(IST).replace(tzinfo=None) for r in matches],
-            y=[r['marker_price'] for r in matches],mode='markers',name=label.title(),
-            marker=dict(color=color,size=11,line=dict(color='white',width=1.5)),
-            text=[h(r['headline']) for r in matches],
-            customdata=[[r['score'],fmt(r['published_at']),fmt(r['silver_projected_at'])] for r in matches],
-            hovertemplate='%{text}<br>Published %{customdata[1]}<br>Silver projected %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra></extra>'))
+    # Combine events in the same displayed second without shifting their times.
+    groups={}
+    for r in articles:
+        if r['marker_price'] is not None:
+            stamp=pd.Timestamp(r[event_field])
+            groups.setdefault(stamp.floor('s'),[]).append(r)
+    markers=[]
+    for rows in groups.values():
+        rows.sort(key=lambda r:r[event_field])
+        first=rows[0]
+        labels={r['sentiment'] for r in rows}
+        label=next(iter(labels)) if len(labels)==1 else 'mixed'
+        lines=[]
+        for row in rows[:3]:
+            headline=str(row['headline'] or '')
+            headline=headline[:85]+('…' if len(headline)>85 else '')
+            lines.append(h(headline)+'<br>'+h(str(row['sentiment']).title())+
+                ' · '+number(row['score'],'score')+' · '+fmt(row[event_field]))
+        if len(rows)>3:
+            lines.append('+'+str(len(rows)-3)+' more · see news timeline')
+        markers.append(dict(at=first[event_field].astimezone(IST).replace(tzinfo=None),
+            price=first['marker_price'],label=label,count=len(rows),
+            tip='<br><br>'.join(lines)))
+    for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725'),('mixed','#64748B')]:
+        matches=[m for m in markers if m['label']==label]
+        if label=='mixed' and not matches: continue
+        fig.add_trace(go.Scatter(x=[m['at'] for m in matches],
+            y=[m['price'] for m in matches],mode='markers+text',name=label.title(),
+            marker=dict(color=color,size=[18 if m['count']>1 else 10 for m in matches],
+                line=dict(color='white',width=1.5)),
+            text=[str(m['count']) if m['count']>1 else '' for m in matches],
+            textposition='middle center',textfont=dict(color='white',size=10),
+            customdata=[m['tip'] for m in matches],
+            hovertemplate='%{customdata}<extra></extra>'))
     if not series.empty:
         end=series.event_time.max().tz_localize(None)
         start=series.event_time.min().tz_localize(None)
