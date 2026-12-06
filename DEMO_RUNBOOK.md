@@ -1,3 +1,96 @@
+# FinTel V6 optimized presentation runbook
+
+## Important status
+
+The new profile is a candidate, not a measured SLA pass. Previous full-load
+P95 was 11.50 s stock and 6.33 s news, with saturated CPU. The new
+transactional Bronze writer and single-pass serving bars need validation.
+Do not present those historical timings as results of this profile.
+
+## Tonight: validate in simulation
+
+Stop the existing supervisor gracefully, wait for its engine and producers
+to exit, and pull with `git pull --ff-only origin fintel-v6-codespace`.
+Never delete checkpoints, Delta data, Kafka topics or PostgreSQL data.
+
+```bash
+cd /workspaces/Fintel
+source .venv-v6/bin/activate
+python -m compileall -q fintel_v6 scripts
+python -m pytest tests_v6 -q
+```
+
+Optional but recommended before starting the presentation run: isolated
+accelerated event-time fixture using real FinBERT and the new writer/bars.
+Keep the existing infrastructure running; stop the simulation supervisor first.
+
+```bash
+mkdir -p ~/fintel-logs
+set -o pipefail
+HF_HUB_OFFLINE=1 SEMANTIC_ENABLED=false V6_DELTA_RS_BRONZE=true \
+V6_DELTA_RS_NEWS=true V6_DELTA_RS_STOCK=true V6_ARROW_STOCK_BARS=true \
+V6_DIRECT_STOCK_QUOTES=true SPARK_MASTER='local[4]' \
+NLP_CPU_THREADS=1 RAYON_NUM_THREADS=2 ARROW_IO_THREADS=2 \
+python scripts/replay-v6-fixture.py --model-workload \
+  2>&1 | tee ~/fintel-logs/v6-optimized-replay.log
+```
+
+The fixture uses its own database, topics and checkpoint directory; its
+accelerated event clock does not prove live provider latency.
+
+Start the full candidate profile using the original checkpoint directories:
+
+```bash
+V6_RUN_MODE=sim HF_HUB_OFFLINE=1 SEMANTIC_ENABLED=false \
+bash scripts/run-v6-complete.sh 2>&1 | tee ~/fintel-logs/v6-optimized.log
+```
+
+Wait for all 10 streaming queries to start and recovery to catch up.
+Open a second terminal for the health check and warmed benchmark.
+
+```bash
+cd /workspaces/Fintel
+source .venv-v6/bin/activate
+curl -fsS http://127.0.0.1:8501/_stcore/health
+set -o pipefail
+LIVE_TICK=false python scripts/benchmark-v6.py --seconds 180 --interval 15 --require-sla \
+  | tee ~/fintel-logs/v6-optimized-benchmark.jsonl
+```
+
+Exit 1 means at least one observed gate failed or lacked evidence. Inspect
+the final JSON line. Repeat a 30-minute warmed run if the short comparison
+is healthy. The gates are not a substitute for replay, reconciliation,
+browser, and actual provider tests.
+
+## Presentation mode
+
+Use `V6_RUN_MODE=auto` rather than `sim` in the launcher to choose at
+startup using the existing IST market calendar (weekday 09:15–15:30,
+excluding configured NSE_HOLIDAYS). The mode is fixed until a graceful
+restart. Populate the actual provider credentials and holiday calendar in
+the private .env.v6 file. Simulation and live data/checkpoints are separate.
+Live publishing every 100 ms does not mean the provider supplies new quotes
+at that frequency; repeated snapshots of the same observation are deduplicated.
+
+## Reversible fallback
+
+If the new writer or serving projection fails, gracefully stop the supervisor
+and restart with these flags. No checkpoint or table reset.
+
+```bash
+V6_RUN_MODE=sim HF_HUB_OFFLINE=1 SEMANTIC_ENABLED=false \
+V6_DELTA_RS_BRONZE=false V6_ARROW_STOCK_BARS=false \
+bash scripts/run-v6-complete.sh
+```
+
+The new Bronze writer uses the existing streaming query UUID and batch ID
+as Delta transaction identity. Stock serving retains its existing additive
+SQL commit guard. Keep the existing Spark shuffle partition setting.
+
+---
+
+## Previous demonstration reference
+
 # FinTel V6 demonstration
 
 Use the four-core simulation with cached ProsusAI FinBERT, exact-only news deduplication, delta-rs stock and news Silver writes, and committed-Silver quote serving. The dashboard labels the simulation prices and displays timestamps in IST.
