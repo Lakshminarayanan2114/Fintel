@@ -20,6 +20,8 @@ from fintel_v6.common.settings import BROKER, DSN
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model-workload',action='store_true',help='Send four additional batches of 12 test articles')
+    parser.add_argument('--abrupt-restart',action='store_true',help='Kill the isolated fixture engine process group and recover from its checkpoints')
+    parser.add_argument('--negative-correlation',action='store_true',help='Controlled synthetic declining price series with genuinely classified negative test text')
     args=parser.parse_args()
     connection=conninfo_to_dict(DSN)
     loopback={'localhost','127.0.0.1','::1'}
@@ -35,7 +37,9 @@ def main():
     environment=dict(os.environ,CI='true',FINTEL_CI_FIXTURE='true',FINTEL_V6_DATA=str(data),
                      V6_STOCK_TOPIC=f'fintel-ci-stock-{ident}',V6_NEWS_TOPIC=f'fintel-ci-news-{ident}',
                      DATABASE_URL=make_conninfo(DSN,dbname=dbname),FINTEL_FIXTURE_LOG=str(data/'engine.log'),
-                     LIVE_TICK='false',V6_BENCH_FIXTURE=str(args.model_workload).lower(),TZ='UTC',
+                     LIVE_TICK='false',V6_BENCH_FIXTURE=str(args.model_workload).lower(),
+                     V6_FIXTURE_ABRUPT=str(args.abrupt_restart).lower(),
+                     V6_FIXTURE_NEGATIVE=str(args.negative_correlation).lower(),TZ='UTC',
                      PYSPARK_PYTHON=sys.executable,PYSPARK_DRIVER_PYTHON=sys.executable)
     print(f'Fixture {data} database={dbname}',flush=True)
     return subprocess.run([sys.executable,'scripts/smoke-v6.py'],env=environment,cwd=ROOT).returncode
