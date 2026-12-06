@@ -12,7 +12,7 @@ def test_exact_only_never_calls_optional_model(monkeypatch):
     monkeypatch.setattr(news_decisions.SemanticIndex, 'match', unexpected)
     calls = []
 
-    def predict(texts):
+    def predict(texts, metrics=None):
         calls.append(texts)
         return [{'sentiment': 'positive'} for _ in texts]
 
