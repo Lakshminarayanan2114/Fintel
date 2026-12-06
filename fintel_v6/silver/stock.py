@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from datetime import timezone
 
 from pyspark.sql import functions as F
 from ..audit.log import record
@@ -42,19 +43,22 @@ def arrow_sink(frame, path):
         collected = time.perf_counter()
         committed = append_arrow_transaction(table, rows, query_id, batch_id)
         finished = now()
-        import pyarrow.compute as pc
-        # Measure actual visibility at durable commit, not Spark's pre-write timestamp.
-        valid_rows = rows.filter(pc.equal(rows['control'], False))
-        ages = pc.divide(pc.cast(pc.subtract(arrow.scalar(finished, type=schema.field('bronze_ingested_at').type), valid_rows['bronze_ingested_at']), arrow.int64()), 1000.0)
+        write_finished = time.perf_counter()
         age_stats = {}
-        if len(ages) and ages.null_count < len(ages):
-            age_stats = dict(bronze_to_silver_batch_p95_ms=pc.quantile(ages, q=.95)[0].as_py(),
-                             bronze_to_silver_max_ms=pc.max(ages).as_py(),
-                             bronze_to_silver_over_2s=pc.sum(pc.cast(pc.greater_equal(ages, 2000), arrow.int64())).as_py())
+        if committed:
+            # The timestamp column is UTC; Spark/Arrow may return naive UTC.
+            ages = sorted((finished - (at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at)).total_seconds()*1000
+                          for control, at in zip(rows['control'].to_pylist(), rows['bronze_ingested_at'].to_pylist())
+                          if control is not True and at is not None)
+            if ages:
+                age_stats = dict(bronze_to_silver_batch_p95_ms=ages[int((len(ages)-1)*.95)],
+                                 bronze_to_silver_max_ms=ages[-1],
+                                 bronze_to_silver_over_2s=sum(age>=2000 for age in ages),
+                                 bronze_to_silver_records=len(ages))
         record('silver_stock_arrow', query_id, batch_id, started, timer,
                status='SUCCESS' if committed else 'REPLAY_COMMITTED',
                output_count=rows.num_rows if committed else 0,
-               collect_ms=(collected-timer)*1000, delta_write_ms=(finished-started).total_seconds()*1000-(collected-timer)*1000,
+               collect_ms=(collected-timer)*1000, delta_write_ms=(write_finished-collected)*1000,
                **(age_stats if committed else {}))
 
     return (frame.writeStream.queryName(name).outputMode('append').foreachBatch(process)
