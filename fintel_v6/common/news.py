@@ -24,7 +24,10 @@ def short_name(name):
 
 
 def search_phrase(name, symbol):
-    name = (short_name(name) or symbol).replace('"', '')
+    full = (name or symbol).replace('"', '').strip()
+    short = short_name(full) or symbol
+    # A one-word company name is often also a person's name.
+    name = full if len(normalized(short).split()) == 1 else short
     return f'"{name}" when:7d'
 
 
@@ -82,8 +85,17 @@ def normalized(text):
 def relevant(text, aliases):
     haystack = ' ' + normalized(text) + ' '
     for alias in aliases:
-        for value in {normalized(alias), normalized(short_name(alias))}:
-            if len(value) >= 3 and ' ' + value + ' ' in haystack:
+        full = normalized(alias)
+        short = normalized(short_name(alias))
+        # Preserve legal names and distinctive multiword aliases.
+        for value in {full, short}:
+            if len(value.split()) >= 2 and ' ' + value + ' ' in haystack:
+                return True
+        # A bare single-word name/ticker is not an entity match.
+        if len(short) >= 3 and len(short.split()) == 1:
+            ticker = re.escape(short)
+            if re.search(r'\\b(?:nse|bse) '+ticker+r'\\b|\\b'+ticker+
+                         r' (?:share price|stock price|shares (?:rise|fall|gain|drop|jump|slip)|quarterly results|q[1-4] results)\\b', haystack):
                 return True
     return False
 
@@ -98,6 +110,6 @@ def discovery_status(event,aliases):
         policy=source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')
         if policy=='blocked': return None
         if re.search(r'\bshare price\s*[-–—]\s*(?:upstox|groww|moneycontrol)\s*$',clean(event.get('headline')),re.I): return None
-        if not relevant(clean(event.get('headline'))+' '+clean(event.get('raw_text')),aliases): return None
+        if not relevant(clean(event.get('headline')),aliases): return None
         return 'TRUSTED_PENDING' if policy=='trusted' else 'UNVERIFIED_SOURCE'
     except (ValueError,TypeError,KeyError,AttributeError): return None
