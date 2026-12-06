@@ -85,8 +85,14 @@ def silver_source_positions():
         if committed is not None:
             # Delta offsets may address a position inside a version or the start of its successor.
             offset = json.loads((offsets / str(committed)).read_text().splitlines()[2])
-            positions[kind] = dict(bronze_version=latest, silver_version=offset['reservoirVersion'],
-                                   silver_file_index=offset['index'])
+            if 'reservoirVersion' in offset:
+                positions[kind] = dict(bronze_version=latest, silver_version=offset['reservoirVersion'],
+                                       silver_file_index=offset['index'])
+            else:
+                state = DATA / 'checkpoints' / ('committed_files_' + kind) / 'state.json'
+                published = json.loads(state.read_text())['next_version'] if state.exists() else None
+                positions[kind] = dict(bronze_version=latest, published_next_version=published,
+                                       silver_file_source_offset=offset)
     return positions
 
 
