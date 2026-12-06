@@ -103,7 +103,7 @@ def classified(all_symbols=False, historical=False):
     return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.category,
         n.sentiment,round(n.score::numeric,3) AS score,n.rss_published_at,n.publisher_modified_at,
         n.discovered_at,n.verified_at,n.processed_at,n.available_at,n.timestamp_source
-        FROM verified_news n WHERE n.published_at """+operator+""" now()-(%s*interval '1 hour')"""+where+"""
+        FROM classified_news n WHERE n.published_at """+operator+""" now()-(%s*interval '1 hour')"""+where+"""
         ORDER BY n.published_at DESC LIMIT 100""",args)
 dashboard_tab, analytics_tab, audit_tab=st.tabs(
     ['Dashboard','Analytics','Audit'],key='navigation',on_change='rerun')
@@ -131,7 +131,7 @@ def overview():
     LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
     LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
     LEFT JOIN LATERAL (
-        SELECT headline,url,published_at,sentiment,category,timestamp_source FROM verified_news
+        SELECT headline,url,published_at,sentiment,category,timestamp_source FROM classified_news
         WHERE symbol=s.symbol AND published_at>=now()-(%s*interval '1 hour') ORDER BY published_at DESC LIMIT 1
     ) n ON true""",(symbol,hours))[0]
     close=quote['close']
@@ -193,9 +193,10 @@ def movement():
     fig=go.Figure()
     for processed,label,color,dash in ((False,'Producer preview','#64748b','dot'),(True,'Processed price','#2563eb','solid')):
         series=samples[samples.processed==processed] if not samples.empty else samples
-        fig.add_trace(go.Scatter(x=series.get('event_time',[]),y=series.get('price',[]),name=label,
+        fig.add_trace(go.Scatter(x=series.event_time.dt.tz_localize(None) if not series.empty else [],y=series.get('price',[]),name=label,
                                 mode='lines+markers',line=dict(color=color,dash=dash),marker=dict(size=3)))
-    fig.update_yaxes(tickformat='.4f')
+    fig.update_yaxes(tickformat='.4f',title='Price (₹)')
+    fig.update_xaxes(title='Observation time (IST)')
     st.plotly_chart(chart_style(fig,250,'selected-movement-'+symbol),width='stretch',key='selected-movement-'+symbol)
 
 @st.fragment(run_every='1.5s')
@@ -213,7 +214,7 @@ def provisional_correlation():
             st.caption(f"{fmt(result['window_start'])} to {fmt(result['window_end'])} · "
                        f"{result['ticks']} processed ticks · return {move} · {context}")
 
-@st.fragment(run_every='8s')
+@st.fragment(run_every='3s')
 def company_overview():
     status_line()
     st.subheader('Recent classified news')
@@ -230,7 +231,7 @@ def company_overview():
         else: st.caption('No unclassified discovery.')
     summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
         WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
-        recent AS (SELECT n.* FROM verified_news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
+        recent AS (SELECT n.* FROM classified_news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
         SELECT (SELECT count(*) FROM active) AS companies,
         (SELECT count(*) FROM latest_market p JOIN active a USING(symbol) WHERE p.event_time>=now()-interval '30 seconds') AS fresh,
         (SELECT max(p.processed_at) FROM latest_market p JOIN active a USING(symbol)) AS latest_processing,
@@ -239,21 +240,23 @@ def company_overview():
     c=st.columns(5)
     for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh processed prices','Positive securities','Negative securities','Neutral securities')):
         col.metric(label,summary[k])
-    st.caption('Latest price processing: '+fmt(summary['latest_processing']))
+    st.caption('Latest price processing: '+fmt(summary['latest_processing'])+' · Distribution uses latest classified article per security.')
     st.subheader('Market overview · active securities')
     table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
         WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
         counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
         count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
-        FROM verified_news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
+        FROM classified_news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
         SELECT a.symbol,a.name,a.nifty50,m.price AS processed_price,m.event_time AS price_time,
         CASE WHEN m.event_time>=now()-interval '30 seconds' THEN 'Processed' WHEN m.event_time IS NOT NULL THEN 'Stale'
         WHEN ps.status='UNAVAILABLE' THEN 'Unavailable' ELSE 'Pending' END AS price_status,
         coalesce(c.positive,0) AS positive,coalesce(c.negative,0) AS negative,coalesce(c.neutral,0) AS neutral,
-        n.headline,n.sentiment,n.url,n.published_at FROM a
+        round((100*(m.price/nullif(r.close,0)-1))::numeric,3) AS day_change_pct,
+        n.headline,n.sentiment,n.score,n.url,n.published_at,n.timestamp_source FROM a
         LEFT JOIN counts c USING(symbol) LEFT JOIN latest_market m USING(symbol)
         LEFT JOIN provider_status ps ON ps.symbol=a.symbol AND ps.kind='stock'
-        LEFT JOIN LATERAL(SELECT headline,sentiment,url,published_at FROM verified_news WHERE symbol=a.symbol AND published_at>=now()-interval '24 hours' ORDER BY published_at DESC LIMIT 1)n ON true
+        LEFT JOIN reference_prices r ON r.symbol=a.symbol
+        LEFT JOIN LATERAL(SELECT headline,sentiment,score,url,published_at,timestamp_source FROM classified_news WHERE symbol=a.symbol AND published_at>=now()-interval '24 hours' ORDER BY published_at DESC LIMIT 1)n ON true
         ORDER BY a.nifty50 DESC,a.symbol"""))
     st.subheader('Recent verified news · all companies')
     rows=classified(True)
@@ -274,7 +277,7 @@ def analytics(hours):
     live=frame(processed_prices())
     articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,n.timestamp_source,
         p.price AS preceding_processed_price,p.event_time AS price_time
-        FROM verified_news n LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples
+        FROM classified_news n LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples
         WHERE symbol=n.symbol AND sample_at BETWEEN date_trunc('second',n.published_at-interval '3 minutes')
             AND n.published_at AND event_time BETWEEN n.published_at-interval '3 minutes' AND n.published_at
         ORDER BY sample_at DESC LIMIT 1)p ON true
@@ -363,6 +366,11 @@ def audit():
         AND stage IN ('silver_stock','silver_news','silver_news_trigger')) AS silver_over_2s,
         sum(input_count) AS input_records,sum(output_count) AS output_records
         FROM batch_audit WHERE run_id=%s AND stage NOT LIKE 'producer_%%' GROUP BY stage ORDER BY stage""",(run,)))
+    st.subheader('Gold projection row counts')
+    table(cached("""SELECT (SELECT count(*) FROM gold_stock) AS stock_windows,
+        (SELECT count(*) FROM classified_news) AS classified_articles,
+        (SELECT count(*) FROM gold_join) AS integrated_windows,
+        (SELECT count(*) FROM alerts) AS preliminary_news_alerts"""))
     st.subheader('Pipeline attempts · current run')
     table(cached("""SELECT audit_id,run_id,query_id,batch_id,stage,status,input_count,output_count,exact_duplicates,
         semantic_duplicates,rejected_count,late_records,watermark_dropped,started_at,completed_at,duration_ms,details
