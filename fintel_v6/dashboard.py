@@ -32,7 +32,7 @@ st.html("""<style>
 .fa table{width:100%;border-collapse:collapse;font-size:13px}
 .fa th{background:#F1F4F8;text-align:left;font-weight:500;color:#64748B;padding:7px 8px;border-bottom:1px solid #DCE2E9;position:sticky;top:0}
 .fa td{padding:7px 8px;border-bottom:1px solid #EEF2F6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
-.fa .scroll{overflow:auto;max-height:420px}
+.fa .scroll{overflow:auto;max-height:420px;min-width:0}.fa .g2>.card{min-width:0;overflow:hidden}
 .fa .pos{color:#16805D}.fa .neg{color:#C44444}.fa .neu{color:#A47725}
 .fa .nr{padding:8px 0;border-bottom:1px solid #E4E9EF}.fa .nr:last-child{border:none}
 .fa .nh{font-size:14px;font-weight:500;line-height:1.4;margin:3px 0}
@@ -85,7 +85,7 @@ def search_report():
     pending=[k for k in required if k not in measure['marks']]
     elapsed=(time.perf_counter()-measure['perf'])*1000
     if pending:
-        st.caption(f'Search elapsed {elapsed/1000:.1f}s · waiting for '+', '.join(pending))
+        st.caption('Awaiting '+', '.join(p.replace('_',' ') for p in pending))
     else:
         complete=max(measure['marks'].values())
         st.caption(f'Full processed search view: {complete/1000:.3f}s · '+('within 10s' if complete<=10000 else '10s target missed'))
@@ -235,21 +235,27 @@ def analytics(hours):
             at=row.event_time
             if prior is not None and (at-prior).total_seconds()>90: x.append(None);y.append(None)
             x.append(at.tz_localize(None));y.append(row.price);prior=at
-        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Finalized Gold close',line=dict(color='#235C96',width=2),connectgaps=False))
+        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Gold close',line=dict(color='#235C96',width=2,shape='hv'),connectgaps=False))
     if not provisional_series.empty:
         fig.add_trace(go.Scatter(x=provisional_series.event_time.dt.tz_localize(None),
-            y=provisional_series.price,mode='lines',name='Recent processed price · provisional',
-            line=dict(color='#235C96',width=1.5,dash='dot'),connectgaps=False))
+            y=provisional_series.price,mode='lines',name='Provisional price',
+            line=dict(color='#235C96',width=1.5,dash='dot',shape='hv'),connectgaps=False))
     # News dots use the latest finalized Gold close at or before publication,
     # only when that window is recent enough; otherwise retain observed price.
     for r in articles:
         if not stock.empty:
             before=stock[(stock.event_time<=pd.Timestamp(r['published_at'])) &
                 (stock.event_time>=pd.Timestamp(r['published_at'])-pd.Timedelta(minutes=1))]
-            if not before.empty:
+            if not before.empty and pd.Timestamp(r['published_at'])<=stock.event_time.max():
                 r['marker_price']=before.iloc[-1].price
                 continue
-        r['marker_price']=r['ref_price']
+        r['marker_price']=None
+        if not provisional_series.empty:
+            at=pd.Timestamp(r['published_at'])
+            if provisional_series.event_time.min()<=at<=provisional_series.event_time.max():
+                before=provisional_series[provisional_series.event_time<=at]
+                if not before.empty and (at-before.iloc[-1].event_time).total_seconds()<=30:
+                    r['marker_price']=before.iloc[-1].price
     for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
         matches=[r for r in articles if r['sentiment']==label and r['marker_price'] is not None]
         if matches:
@@ -294,15 +300,18 @@ def audit():
         round((max(duration_ms)/1000)::numeric,3) AS max_s,
         count(*) FILTER(WHERE input_count>0 AND duration_ms>=2000) AS over2
         FROM batch_audit WHERE run_id=%s GROUP BY stage ORDER BY stage""",(rid,))
-    gold=gold_rows()
+    by_stage={r['stage']:r for r in stages}
+    gold_summary=[]
+    for stage in ('gold_stock','gold_news','gold_join'):
+        r=by_stage.get(stage)
+        if r:
+            gold_summary.append([cell(stage),cell('FAILURES' if r['failures'] else 'SUCCESS'),cell(r['batches']),cell(r['inputs']),cell(r['p95_s'])])
+        else:
+            gold_summary.append([cell(stage),cell('No batch recorded'),cell(0),cell(None),cell(None)])
     html(status()+cards([('Tickers processed',totals['tickers'],''),('Distinct news articles',totals['articles'],''),
         ('Audit batches',totals['batches'],''),('Alerts generated',totals['alerts'],'')])+
         cards([('Reported tick inputs',inputs['ticks'],''),('Reported news inputs',inputs['news'],'')],True)+
-        gridtable('Gold processing summary',['Job name','Status','Batches','Input rows','Reported output / stored total','P95 (s)'],
-        [[cell(r['stage']),cell('FAILURES' if r['failures'] else 'SUCCESS'),cell(r['batches']),cell(r['inputs']),cell(r['outputs'] if r['outputs'] is not None else {'gold_stock':totals['stock_windows'],'gold_join':totals['integrated']}.get(r['stage'])),cell(r['p95_s'])]
-        for r in stages if r['stage'] in ('gold_stock','gold_news','gold_join')],180)+
-        
-        
+        gridtable('Gold processing summary · current run',['Job name','Status','Batches','Input rows','P95 (s)'],gold_summary,180)+
         gridtable('PostgreSQL Gold table counts',['Gold table','Total rows'],[[cell(k),cell(totals[v])] for k,v in
         [('stock_windows','stock_windows'),('classified_news distinct articles','articles'),('integrated','integrated'),('alerts','alerts'),('audit','batches')]],220)+
         gridtable('Layer processing latency · current run',['Stage','Batches','P95 (s)','Max (s)','≥2s','Failures'],
