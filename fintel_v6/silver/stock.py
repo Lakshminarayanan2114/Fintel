@@ -74,7 +74,12 @@ def start(s):
         # Bound driver materialization during recovery. Delta admits at least
         # one file even when that file exceeds its soft byte limit.
         reader = reader.option('maxFilesPerTrigger', 16).option('maxBytesPerTrigger', '64m')
-    d=build(reader.load(str(DATA/'bronze'/'stock')))
+    if flag('V6_COMMITTED_FILE_SOURCE'):
+        from .committed_files import reader as committed_reader
+        raw = committed_reader(s, 'stock', 16)
+    else:
+        raw = reader.load(str(DATA/'bronze'/'stock'))
+    d=build(raw)
     good=(d.where('valid').withWatermark('event_time','10 minutes').dropDuplicatesWithinWatermark(['event_id'])
           .drop('raw_payload','valid').withColumn('silver_processed_at',F.current_timestamp()))
     bad=d.where('NOT valid')
