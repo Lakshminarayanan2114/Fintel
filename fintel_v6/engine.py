@@ -44,6 +44,7 @@ def main():
             raise RuntimeError('Hybrid checkpoint exists: use V6_HYBRID=true; old Spark cursors are stale')
         LOG.info('PREPARE Silver news before starting streaming jobs')
         start_news=news.prepare(s, stop)
+        if errors: raise RuntimeError('Hybrid startup failed') from errors[0]
         if stop.is_set(): return
         starters = (
             ('stock_path',lambda: [bronze.start(s,'stock')]),
@@ -57,6 +58,7 @@ def main():
         if hybrid:
             starters=starters[2:5]
         for pool,start in starters:
+            if errors: raise RuntimeError('Hybrid startup failed') from errors[0]
             if stop.is_set(): return
             with scheduler_pool(s,pool):
                 queries.extend(start())
