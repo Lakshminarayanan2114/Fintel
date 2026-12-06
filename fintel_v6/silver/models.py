@@ -1,16 +1,20 @@
 import logging
+import threading
+from collections import OrderedDict
 import os
 import time
 import pandas as pd
 from pyspark.sql.functions import pandas_udf
 from pyspark.sql.types import StructType,StructField,StringType,DoubleType
 _FIN=None
+_FIN_LOCK=threading.RLock()
+_PREDICTIONS=OrderedDict()
 def model_device():
     import torch
     device=os.getenv('MODEL_DEVICE','auto')
     return ('cuda' if torch.cuda.is_available() else 'cpu') if device=='auto' else device
 
-def finbert(texts):
+def _infer(texts):
     global _FIN
     import torch
     from transformers import AutoTokenizer,AutoModelForSequenceClassification
@@ -33,6 +37,33 @@ def finbert(texts):
                 d={labels[j]:float(v) for j,v in enumerate(row)}
                 out.append(dict(sentiment=max(d,key=d.get),positive=d['positive'],negative=d['negative'],neutral=d['neutral'],score=d['positive']-d['negative']))
     return out
+def finbert(texts):
+    """Bounded process-local prediction cache; durable decisions remain authoritative.
+
+    Cache only the exact model input. Do not cache delivery identity or duplicate
+    outcomes. Serialize model use so priority and Silver do not compete for CPU.
+    A model change requires a process restart, as before.
+    """
+    texts=list(texts)
+    if not texts:
+        return []
+    limit=max(0,int(os.getenv('V6_FINBERT_CACHE_SIZE','4096')))
+    with _FIN_LOCK:
+        if not limit:
+            return _infer(texts)
+        keys=[(os.getenv('FINBERT_PATH','ProsusAI/finbert'),
+               os.getenv('NLP_MAX_TOKENS','128'),text) for text in texts]
+        missing=list(dict.fromkeys(key for key in keys if key not in _PREDICTIONS))
+        for key,prediction in zip(missing,_infer([key[2] for key in missing]) if missing else []):
+            _PREDICTIONS[key]=dict(prediction)
+        # Return independent dicts before evicting (one batch can exceed limit).
+        result=[dict(_PREDICTIONS[key]) for key in keys]
+        for key in keys:
+            _PREDICTIONS.move_to_end(key)
+        while len(_PREDICTIONS)>limit:
+            _PREDICTIONS.popitem(last=False)
+        return result
+
 SENTIMENT=StructType([StructField('sentiment',StringType())]+[StructField(k,DoubleType()) for k in ('positive','negative','neutral','score')])
 @pandas_udf(SENTIMENT)
 def classify(texts: pd.Series) -> pd.DataFrame:
