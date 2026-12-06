@@ -133,7 +133,8 @@ def prepare(s, stop=None):
                 record('silver_news', qid, bid, started, perf, status='REPLAY_COMMITTED')
                 return
             events = []
-            for raw in batch.select('topic', 'partition', 'offset', 'raw_payload').collect():
+            bronze_times = {}
+            for raw in batch.select('topic', 'partition', 'offset', 'raw_payload', 'bronze_ingested_at').collect():
                 try:
                     event = json.loads(raw.raw_payload)
                     if not isinstance(event, dict):
@@ -143,6 +144,9 @@ def prepare(s, stop=None):
                 metadata = dict(topic=raw.topic, partition=raw.partition, offset=raw.offset,
                                 query_id=qid, batch_id=bid, control=False, historical=False)
                 events.append((event, metadata))
+                if raw.bronze_ingested_at is not None:
+                    at = raw.bronze_ingested_at
+                    bronze_times[(raw.topic, raw.partition, raw.offset)] = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
             if not events:
                 return
             collected = time.perf_counter()
@@ -158,7 +162,13 @@ def prepare(s, stop=None):
             for row in result:
                 row['silver_processed_at'] = finished
             write_ledger(result,bid)
+            committed_at = now()
+            write_finished = time.perf_counter()
             last_committed = bid
+            ages = sorted((committed_at - bronze_times[(r['topic'], r['partition'], r['offset'])]).total_seconds()*1000
+                          for r in result if not r.get('control') and (r['topic'], r['partition'], r['offset']) in bronze_times)
+            age_stats = dict(bronze_to_silver_max_ms=max(ages),
+                             bronze_to_silver_over_2s=sum(a >= 2000 for a in ages)) if ages else {}
             record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
                    canonical=sum(r['outcome'] == 'CANONICAL' for r in result),
                    exact_duplicates=sum(r['outcome'] == 'EXACT_DUPLICATE' for r in result),
@@ -166,10 +176,10 @@ def prepare(s, stop=None):
                    rejected_count=sum(r['outcome'] == 'REJECTED' for r in result),
                 collect_ms=round((collected-perf)*1000,1),
                 resolve_ms=round((resolved-collected)*1000,1),
-                delta_write_ms=round((time.perf_counter()-resolved)*1000,1),
+                delta_write_ms=round((write_finished-resolved)*1000,1),
                    semantic_enabled=decisions.index.enabled, spec_limit_ms=SILVER_LIMIT_MS,
                    ledger_writer='delta-rs' if flag('V6_DELTA_RS_NEWS') else 'spark',
-                   within_spec=(time.perf_counter()-perf)*1000 < SILVER_LIMIT_MS, **model_timings)
+                   within_spec=(write_finished-perf)*1000 < SILVER_LIMIT_MS, **model_timings, **age_stats)
         except Exception as exc:
             record('silver_news', qid, bid, started, perf, status='FAILED', error=type(exc).__name__)
             raise
