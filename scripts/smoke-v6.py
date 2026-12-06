@@ -81,6 +81,8 @@ try:
     for i in range(10):
         t=base+timedelta(minutes=1,seconds=i)
         ticks.append(sim.next('TESTFIN','ci',i,t))
+        if flag('V6_FIXTURE_NEGATIVE'):
+            ticks[-1]['price']=100.0-i
         send(STOCK_TOPIC,ticks[-1])
     clock(base+timedelta(minutes=5))
     wait_for('stock reached PostgreSQL',lambda:count("SELECT count(*) AS n FROM latest_market WHERE symbol='TESTFIN'")==1)
@@ -94,6 +96,9 @@ try:
     wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark'<>'1970-01-01T00:00:00.000Z'")>0)
     t=base+timedelta(minutes=1)
     article=dict(kind='news',symbol='TESTFIN',article_id='ci-late-article',headline='Test Finance reports strong quarterly profits',raw_text='Test Finance profits rose strongly',publisher='Reuters',publisher_url='https://www.reuters.com',url='https://www.reuters.com/',published_at=t.isoformat(),fetched_at=(t+timedelta(minutes=4)).isoformat(),control=False)
+    if flag('V6_FIXTURE_NEGATIVE'):
+        article.update(headline='Test Finance suffers severe quarterly losses and faces bankruptcy',
+                       raw_text='Test Finance suffers severe quarterly losses and faces bankruptcy')
     send(NEWS_TOPIC,article)
     article.update(original_url='https://www.reuters.com/fixture',publisher_published_at=t.isoformat(),
                    verified_at=now().isoformat(),news_category='Financial results',delivery_variant='publisher_verified')
@@ -115,7 +120,13 @@ try:
     assert provisional['mean_sentiment'] is not None
     assert count("SELECT count(*) AS n FROM gold_join WHERE symbol='TESTFIN'")==0
     print('PASS provisional sentiment before watermark and no look-ahead',flush=True)
-    shutdown(engine)
+    if flag('V6_FIXTURE_ABRUPT'):
+        os.killpg(engine.pid,signal.SIGKILL)
+        engine.wait(timeout=30)
+        assert engine.returncode==-signal.SIGKILL
+        print('PASS isolated engine forcibly terminated; recovering same checkpoints',flush=True)
+    else:
+        shutdown(engine)
     previous_starts=logpath.read_text(errors='replace').count(startup_marker)
     engine=launch()
     wait_for('same streaming checkpoints restarted',lambda:logpath.read_text(errors='replace').count(startup_marker)>previous_starts)
@@ -142,6 +153,9 @@ try:
     pg_rows=query("""SELECT window_start,window_end,tick_count,news_count,avg_sentiment,price_change_pct
         FROM gold_join WHERE symbol='TESTFIN' ORDER BY window_start""")
     assert sorted(delta_rows,key=lambda row:row['window_start'])==pg_rows
+    if flag('V6_FIXTURE_NEGATIVE'):
+        assert all(row['avg_sentiment'] < 0 and row['price_change_pct'] < 0 for row in pg_rows)
+        print('PASS negative FinBERT score and declining synthetic prices aligned in five windows',flush=True)
     assert all(row['window_end']-row['window_start']==timedelta(minutes=5) for row in pg_rows)
     assert all(b['window_start']-a['window_start']==timedelta(minutes=1) for a,b in zip(pg_rows,pg_rows[1:]))
     print('PASS finalized Delta and PostgreSQL Gold match on five 5m windows with 1m slides',flush=True)
