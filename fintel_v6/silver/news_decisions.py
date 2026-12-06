@@ -10,9 +10,9 @@ from datetime import timedelta
 from psycopg.types.json import Jsonb
 
 from ..common.db import connect
-from ..common.news import clean, relevant
-from ..common.publisher import approved
-from ..common.settings import now, parse_time
+from ..common.news import clean, relevant, discovery_status, host
+from ..common.publisher import approved, category
+from ..common.settings import now, parse_time, flag
 from .index import SemanticIndex
 from .models import finbert
 
@@ -29,7 +29,19 @@ def validate(event, aliases):
     if not all(row.get(key) for key in ('article_id', 'symbol', 'headline', 'url')):
         raise ValueError('missing article fields')
     if event.get('delivery_variant') != 'publisher_verified':
-        return dict(row, fetched_at=discovered, outcome='PENDING_VERIFICATION')
+        if not flag('V6_RSS_DIRECT') or event.get('delivery_variant') != 'rss_reported':
+            return dict(row, fetched_at=discovered, outcome='PENDING_VERIFICATION')
+        if not discovery_status(event, aliases) or not host(event.get('publisher_url','')):
+            raise ValueError('RSS company/source evidence required')
+        published = parse_time(event['published_at'])
+        if not published <= discovered <= now():
+            raise ValueError('invalid RSS publication chronology')
+        row.update(published_at=published, fetched_at=discovered, reason='RSS_REPORTED',
+                   historical=discovered-published > timedelta(minutes=10),
+                   text=row['headline'], category=category(row['headline']),
+                   discovered_at=discovered,rss_published_at=published,publisher_modified_at=None)
+        row['content_hash']='verified:'+hashlib.sha256(row['text'].casefold().encode()).hexdigest()
+        return row
     original = event['original_url']
     if not approved(original) or not relevant(row['headline'], aliases):
         raise ValueError('publisher approval required')
@@ -60,13 +72,13 @@ def exact_keys(row):
 def persist_publication(c, row):
     c.execute("""INSERT INTO news_publications
         (symbol,article_id,original_url,rss_published_at,publisher_published_at,publisher_modified_at,
-         discovered_at,verified_at,processed_at,category)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+         discovered_at,verified_at,processed_at,category,timestamp_source)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         ON CONFLICT (symbol,article_id) DO UPDATE SET
         publisher_modified_at=greatest(news_publications.publisher_modified_at,excluded.publisher_modified_at)
         WHERE news_publications.publisher_published_at=excluded.publisher_published_at""",
-        (row['symbol'],row['article_id'],row['url'],row['rss_published_at'],row['published_at'],
-         row['publisher_modified_at'],row['discovered_at'],row['fetched_at'],now(),row['category']))
+        (row['symbol'],row['article_id'],row['url'],row['rss_published_at'],row['published_at'] if row['reason']=='PUBLISHER_VERIFIED' else None,
+         row['publisher_modified_at'],row['discovered_at'],row['fetched_at'] if row['reason']=='PUBLISHER_VERIFIED' else None,now(),row['category'],row['reason']))
 
 
 
