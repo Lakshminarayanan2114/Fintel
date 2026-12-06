@@ -205,11 +205,13 @@ def analytics(hours):
        ('Latest news sentiment',str(article.get('sentiment') or '—').title(),sentiment(article.get('sentiment'))),
        ('FinBERT score',number(article.get('score'),'score'),'')])+
        '<div class="cap">Window end: '+fmt(latest['window_end'])+' · Latest processed price: '+number(latest['price'],'price')+' · Observation: '+fmt(latest['event_time'])+' · Price projection: '+fmt(latest['processed_at'])+'</div>')
+    # Load retained history independently of the initial viewport.
     stock=frame(cached("""SELECT window_end AS event_time,close AS price FROM gold_stock
-      WHERE symbol=%s AND window_end>=now()-(%s*interval '1 hour') ORDER BY window_end LIMIT 20000""",(symbol,hours)))
-    live=frame(cached("""SELECT event_time,price FROM (SELECT event_time,price FROM market_samples WHERE symbol=%s
-      AND sample_at>=now()-(%s*interval '1 hour') ORDER BY sample_at DESC LIMIT 900) x ORDER BY event_time""",(symbol,hours)))
+      WHERE symbol=%s AND window_end>=now()-interval '30 days' ORDER BY window_end DESC LIMIT 43200""",(symbol,)))
+    live=frame(cached("""SELECT last_event_time AS event_time,close AS price FROM market_bars
+      WHERE symbol=%s AND last_event_time>=now()-interval '30 days' ORDER BY last_event_time DESC LIMIT 43200""",(symbol,)))
     articles=cached("""SELECT n.headline,n.url,n.sentiment,n.score,n.published_at,n.available_at,n.timestamp_source,
+      n.silver_projected_at,
       p.price AS ref_price,p.event_time AS ref_time,
       100*(p5.price/nullif(p.price,0)-1) AS ret5,100*(p15.price/nullif(p.price,0)-1) AS ret15
       FROM classified_news n
@@ -222,63 +224,67 @@ def analytics(hours):
       LEFT JOIN LATERAL(SELECT price FROM market_samples WHERE symbol=n.symbol
           AND sample_at BETWEEN date_trunc('second',n.published_at+interval '15 minutes') AND n.published_at+interval '15 minutes 10 seconds'
           AND event_time BETWEEN n.published_at+interval '15 minutes' AND n.published_at+interval '15 minutes 10 seconds' ORDER BY sample_at LIMIT 1)p15 ON true
-      WHERE n.symbol=%s AND n.silver_projected_at IS NOT NULL AND n.published_at>=now()-(%s*interval '1 hour')
-      ORDER BY n.published_at DESC LIMIT 100""",(symbol,hours))
-    series=stock.copy()
+      WHERE n.symbol=%s AND n.silver_projected_at IS NOT NULL
+      AND (n.published_at>=now()-interval '30 days' OR n.available_at>=now()-interval '30 days')
+      ORDER BY n.available_at DESC LIMIT 1000""",(symbol,))
+    # One price series, finalized Gold closes followed by minute-bar observations.
     provisional_series=live if stock.empty else live[live.event_time>stock.event_time.max()] if not live.empty else live
+    series=pd.concat([stock,provisional_series],ignore_index=True)
     fig=go.Figure()
     if not series.empty:
-        series=series.drop_duplicates('event_time',keep='last').sort_values('event_time')
-        # Break lines across missing sessions or large gaps.
+        series=series.dropna(subset=['event_time','price']).drop_duplicates('event_time',keep='last').sort_values('event_time')
         x=[];y=[];prior=None
         for row in series.itertuples():
             at=row.event_time
-            if prior is not None and (at-prior).total_seconds()>90: x.append(None);y.append(None)
+            if prior is not None and (at-prior).total_seconds()>120: x.append(None);y.append(None)
             x.append(at.tz_localize(None));y.append(row.price);prior=at
-        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Gold close',line=dict(color='#235C96',width=2,shape='hv'),connectgaps=False))
-    if not provisional_series.empty:
-        fig.add_trace(go.Scatter(x=provisional_series.event_time.dt.tz_localize(None),
-            y=provisional_series.price,mode='lines',name='Provisional price',
-            line=dict(color='#235C96',width=1.5,dash='dot',shape='hv'),connectgaps=False))
-    # News dots use the latest finalized Gold close at or before publication,
-    # only when that window is recent enough; otherwise retain observed price.
+        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Price',line=dict(color='#235C96',width=2,shape='linear'),connectgaps=False))
+    # Publication and processing are separate real timestamps.
+    event_mode=st.segmented_control('News event time',['Published','Processed'],default='Processed',key='event_time_mode')
+    event_mode=event_mode or 'Processed'
+    event_field='published_at' if event_mode=='Published' else 'silver_projected_at'
     for r in articles:
-        if not stock.empty:
-            before=stock[(stock.event_time<=pd.Timestamp(r['published_at'])) &
-                (stock.event_time>=pd.Timestamp(r['published_at'])-pd.Timedelta(minutes=1))]
-            if not before.empty and pd.Timestamp(r['published_at'])<=stock.event_time.max():
-                r['marker_price']=before.iloc[-1].price
-                continue
         r['marker_price']=None
-        if not provisional_series.empty:
-            at=pd.Timestamp(r['published_at'])
-            if provisional_series.event_time.min()<=at<=provisional_series.event_time.max():
-                before=provisional_series[provisional_series.event_time<=at]
-                if not before.empty and (at-before.iloc[-1].event_time).total_seconds()<=30:
-                    r['marker_price']=before.iloc[-1].price
+        at=pd.Timestamp(r[event_field])
+        if not series.empty and series.event_time.min()<=at<=series.event_time.max():
+            before=series[series.event_time<=at]
+            after=series[series.event_time>=at]
+            if not before.empty and not after.empty:
+                l=before.iloc[-1]; u=after.iloc[0]
+                span=(u.event_time-l.event_time).total_seconds()
+                if span<=120:
+                    fraction=(at-l.event_time).total_seconds()/span if span else 0
+                    # Visual interpolation on the displayed line, not a measured trade price.
+                    r['marker_price']=float(l.price)+(float(u.price)-float(l.price))*fraction
     for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
         matches=[r for r in articles if r['sentiment']==label and r['marker_price'] is not None]
-        if matches:
-            fig.add_trace(go.Scatter(x=[r['published_at'].astimezone(IST).replace(tzinfo=None) for r in matches],
-                y=[r['marker_price'] for r in matches],mode='markers',name=label.title(),
-                marker=dict(color=color,size=10,line=dict(color='white',width=1)),
-                text=[h(r['headline']) for r in matches],customdata=[r['score'] for r in matches],
-                hovertemplate='%{text}<br>%{x|%d %b %H:%M:%S} IST<br>₹%{y:.2f}<br>Score %{customdata:.3f}<extra></extra>'))
+        fig.add_trace(go.Scatter(x=[r[event_field].astimezone(IST).replace(tzinfo=None) for r in matches],
+            y=[r['marker_price'] for r in matches],mode='markers',name=label.title(),
+            marker=dict(color=color,size=11,line=dict(color='white',width=1.5)),
+            text=[h(r['headline']) for r in matches],
+            customdata=[[r['score'],fmt(r['published_at']),fmt(r['silver_projected_at'])] for r in matches],
+            hovertemplate='%{text}<br>Published %{customdata[1]}<br>Silver projected %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra></extra>'))
+    if not series.empty:
+        end=series.event_time.max().tz_localize(None)
+        start=end-pd.Timedelta(hours=hours)
+        fig.update_xaxes(range=[start,end],rangeslider=dict(visible=True,thickness=.09))
+    fig.update_layout(dragmode='pan',legend=dict(orientation='h',y=1.08,x=0))
     left,right=st.columns([7,3],gap='small')
     with left:
         with st.container(border=True):
             st.markdown('**'+symbol+' · Stock price and news events**')
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
-            if fig.data: st.plotly_chart(chart_style(fig,340,symbol+str(hours)),width='stretch',key='price-news')
+            if not series.empty: st.plotly_chart(chart_style(fig,420,symbol+str(hours)+event_mode),width='stretch',key='price-news',config={'scrollZoom':True,'displaylogo':False})
             else: st.caption('Waiting for processed stock observations.')
-            st.caption('Gold: 5m window · 1m slide · 10m watermark')
+            st.caption('Gold: 5m / 1m slide / 10m watermark · Recent minute prices are provisional')
+            st.caption('Drag or use the history slider · '+str(sum(r['marker_price'] is not None for r in articles))+' matched news events · Dots positioned on chart line')
     with right: html(news_panel(news,'Latest news timeline'))
     search_mark('price_chart',not series.empty or not provisional_series.empty)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
     html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','15m ret %','Published (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
-          num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles],300)+
+          num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles if r['published_at']>=now()-pd.Timedelta(hours=hours) or r['silver_projected_at']>=now()-pd.Timedelta(hours=hours)],300)+
         
         
         '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
