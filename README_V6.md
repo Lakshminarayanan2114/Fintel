@@ -1,15 +1,15 @@
 # FinTel V6 — dynamic NSE market and news streaming
 
-**Acceptance status** · The isolated Kafka-to-PostgreSQL path produced matched Gold rows for four-minute-late news. The two-second Silver target has failed in the tested Codespace. See the validation results below.
+**Acceptance status** · Search uses a durable priority path for ordinary classified news and a labeled producer price preview while Spark catches up. The full two-second Silver target remains open. See the Codespace results below.
 
 ## 1. Layout and processing
 
 - common: official equity registry, NIFTY 50 subscriptions, providers, durable SQLite outbox, configuration and DB schema.
 - bronze: Kafka to immutable Delta, including source payload, partition, offset and ingestion time.
-- silver: stock validation and watermark-based event-id dedup; news validation, trusted publishers, exact hash dedup, optional MiniLM + cosine/FAISS HNSW (only for sufficiently large candidate sets), FinBERT.
+- silver: stock validation and watermark-based event-ID deduplication. News applies publisher and relevance checks, exact hashing, MiniLM cosine matching, and FinBERT classification. The news decision table coordinates the search and Bronze replay paths.
 - gold: independent 5-minute/1-minute sliding stock and news aggregations, 10-minute event-time watermarks, then actual streaming join of finalized window streams; Delta output. PostgreSQL serving includes latest prices, minute bars, samples, news, preliminary alerts and joined Gold windows.
 - audit: per-stage batch timings, counts, state and watermark metrics, durable local audit spool, PostgreSQL mirror. Unknown counts remain null.
-- dashboard: Dashboard, Analytics and Audit tabs query PostgreSQL. Headline sentiment, market graphs and finalized windows use processed data. Discovery rows carry a separate status. Timestamps display in IST.
+- dashboard: Dashboard, Analytics and Audit tabs query PostgreSQL. Headline sentiment and finalized windows use processed data. The selected price can use a labeled preview of a stock event already inserted into the outbox. Discovery rows carry a separate status. Timestamps display in IST.
 
 Live and simulated modes use different Kafka topics, PostgreSQL schemas and Delta/checkpoint paths. Clock records advance quiet streams; they are internal control records, not securities or news. Historical news is retained for viewing, not treated as a fresh trading signal. Final windows can take at least the watermark delay to appear; immediate views are served from Silver.
 
@@ -82,13 +82,15 @@ Do not start a second ETL against the same schema/checkpoints. Keep the laptop a
 
 ## 6. Operational profiles
 
-Default local: 55 active slots (NIFTY 50 plus recent requested equities, with priority), 3 partitions, local[3], 3g JVM, 4 shuffle partitions, stock cap 1000 offsets/trigger, news cap 16, one-second target trigger. The active limit has a floor of 50 to retain every NIFTY 50 constituent. The remaining slots are for recent searches. Higher caps are not automatically faster. On Codespaces the separate example profile increases Spark slots and JVM memory for a suitable machine; choose based on actual free RAM. Existing Kafka topic partition counts are not changed automatically.
+Default local: 55 active slots (NIFTY 50 plus recent requested equities, with priority), 3 partitions, local[3], 3g JVM, 4 shuffle partitions, stock cap 1000 offsets/trigger, news cap 16, one-second target trigger. The active limit has a floor of 51 to retain every NIFTY 50 constituent and one search slot. The remaining slots are for recent searches. Higher caps are not automatically faster. On Codespaces the separate example profile increases Spark slots and JVM memory for a suitable machine; choose based on actual free RAM. Existing Kafka topic partition counts are not changed automatically.
 
 LIVE_TICK=false: GBM 100 ms nominal per active symbol, initialized using last completed session's actual open and close (no invented fallback if provider fails). LIVE_TICK=true: IndianAPI, Yahoo Finance, then Economic Times if mapped. 100 ms publication does not mean exchange quotes update that fast. LIVE_POLL_SECONDS sets upstream refresh. Repeated observations have stable IDs; invalid/late data and duplicates are accounted separately. Real traded volume is only stored where available; missing live volume stays null. Keep simulation separate and never treat it as real market evidence.
 
-News polls each tracked company every 600 seconds; a fresh search schedules priority fetch independent of periodic cadence. RSS publisher identity and company relevance are validated. Unverified or blacklisted sources are rejected in Silver while Bronze remains intact. RSS summaries are not full publisher articles. No guarantee that any provider covers every equity. New search requests can load cached results immediately, then data updates progressively; an external API timeout, Kafka backlog, model warmup or unavailable article can exceed 10 seconds. Do not hide that.
+News polls each tracked company every 600 seconds. A fresh selection gets a reserved RSS fetch worker. It queries the company name and ticker separately in parallel, preserving both responses in the raw outbox. RSS publisher identity and company relevance are checked before classification. Unverified links can appear in discovery. The Silver ledger records rejected entries, and Kafka and Bronze retain the raw payloads. Provider availability and article coverage vary by company.
 
-FinBERT defaults to ProsusAI/finbert (three-class checkpoint; set FINBERT_PATH to a compatible local sentiment checkpoint). MiniLM defaults to all-MiniLM-L6-v2; set MINILM_PATH for offline model directories. The default Pandas UDF enriches canonical rows in the Delta write job. Noncanonical rows bypass model inference. Set MODEL_DEVICE=cpu or cuda to override automatic device selection. Models load once per Python worker; warmup is best effort. The per-company vector index is rebuilt from recent canonical Silver vectors. FAISS HNSW retrieves candidates; exact cosine checks and simple financial fact guards follow. Small candidate sets use NumPy. Recall is approximate and bounded to 48h / 50,000 vectors; similar does not prove duplicate. A measured MiniLM and cosine budget breach or a semantic component error latches semantic processing off in the mode-specific semantic-disabled.txt file. Full Spark trigger overruns are reported independently. Subsequent batches retain exact hashing and FinBERT. It does not interrupt a running model inference or guarantee future batches meet 2 seconds. Inspect audit; only while stopped, remove that latch to re-enable an experiment. Set SEMANTIC_ENABLED=false for the exact-only baseline. FINBERT_PANDAS_UDF=false is an optional CPU driver baseline, not the default spec path.
+Eligible search articles enter a durable priority queue in the same SQLite transaction as the raw outbox rows. The engine drains this queue independently of the normal Spark backlog, one article per queued company per pass. One PostgreSQL decision per symbol and content hash coordinates both paths. It stores genuine model results and reserves a single Kafka source position for the canonical Silver row. The priority worker projects the article to PostgreSQL immediately. The ordinary Kafka → Bronze → Silver → Gold path reuses the decision when the delivery arrives. Gold still uses publication time and its own watermark. A priority retry after SQL commit preserves the first availability timestamp.
+
+FinBERT defaults to ProsusAI/finbert and MiniLM to all-MiniLM-L6-v2. Set FINBERT_PATH or MINILM_PATH for compatible local checkpoints, and MODEL_DEVICE to override automatic device selection. The engine warms both models once. Matching uses indexed, per-company candidates within 48 hours of publication and at most 50,000 vectors per query by default. Small sets use NumPy cosine, and larger sets use FAISS HNSW with an exact cosine and financial-fact check. Set SEMANTIC_ENABLED=false for an explicit exact-only run. A slow batch does not disable MiniLM. Upgrading imports recent decisions from existing Silver once per checkpoint lineage.
 
 ## 7. Tests and acceptance
 
@@ -101,7 +103,39 @@ First run simulation. Wait for model warmup and ALL STREAMING QUERIES STARTED. O
 
 The CI fixture uses a PostgreSQL database whose name starts with `fintel_ci`, Kafka topics whose names start with `fintel-ci-`, and a fresh directory with `ci-fixture` in its name. The fixture sends a classified article four minutes behind the latest news event time, restarts from the same checkpoints, resends duplicate events, and checks five matched windows and exact counts in PostgreSQL. Use unique fixture resource names for every invocation. The CI workflow supplies the environment variables and runs the fixture with `.venv-v6/bin/python scripts/smoke-v6.py`.
 
-### Codespace measurements · 6 December 2026
+### Four-core Codespace measurements · 6 December 2026
+
+The final simulation used 4 logical CPUs, a 3 GiB Spark heap, and a Codespace with approximately 15 GiB of usable RAM. The controlled restart reused the Kafka topics, PostgreSQL schema, Delta tables, and checkpoints. All 50 Nifty companies remained pinned with stored prices, and PostgreSQL recorded a successful RSS fetch for each.
+
+The six-minute measurement used 13 SQL samples spanning 360.25 seconds. Kafka acknowledged 195,029 stock-topic records (541.4/s), and Bronze consumed 200,147 (555.6/s), including retained records and clock messages. Sampled stock Kafka backlog stayed at zero. News Bronze consumed 2,833 records (7.86/s) and reduced its Kafka backlog from 26,438 to 24,657. News Silver consumed 498 records (1.38/s). A separate checkpoint snapshot found a 458-version Bronze-to-Silver gap for news and a one-version gap for stock. A Delta version gap is a commit count, not a record count.
+
+| Six-minute measurement | Nonempty batches | Median | P95 | Max | At least 2 s |
+|---|---:|---:|---:|---:|---:|
+| Stock Silver full Spark trigger | 26 | 13.24 s | 21.46 s | 28.53 s | 26 |
+| News Silver callback | 25 | 13.16 s | 17.21 s | 20.63 s | 25 |
+| News Silver full Spark trigger | 25 | 14.34 s | 20.52 s | 23.09 s | 25 |
+| Priority classification and PostgreSQL projection | 102 | 1.03 s | 2.76 s | 3.67 s | 11 |
+
+The priority path processed 141 inputs and projected 108 canonical article results during that interval. Its timing starts when the queue worker takes a batch and excludes RSS, queue wait, and browser refresh. The newest processed market event was 23.6–128.5 seconds old across the 13 samples. All 50 Nifty prices were within 30 seconds of the sample time in two samples. Gold stock windows increased from 8,510 to 8,975. The normal simulation reported zero matched Gold rows during the measurement.
+
+The isolated Gold fixture confirmed a genuine four-minute-late article reached PostgreSQL via priority classification before Kafka ingestion. On the original checkpoints, its two Kafka deliveries produced two Bronze records, one canonical Silver record with a FinBERT prediction and a 384-dimensional MiniLM embedding, one exact duplicate, and five matching Gold rows with ten ticks and one article per window. Direct Delta and PostgreSQL reads agreed. A separate outbox fixture retained a queued event during broker connection refusal and delivered it once after the sender restarted with the working broker, using its own Kafka topic. The running broker remained available.
+
+The search diagnosis found producer previews disabled by the old complete launcher and priority fetches entering the ordinary outbox and Spark backlog. The company-name query returned 55 HAL entries, of which 13 passed the publisher and relevance checks in a standalone comparison. The combined RSS query returned fewer entries, so priority collection now runs the company-name and ticker queries separately. A warm HAL browser retest showed a price preview in 1.25 seconds and a classified headline in 1.61 seconds. The final sweep below started with uncached, non-prefetched symbols and reconciled the visible price and article link against PostgreSQL for the selected symbol.
+
+| NSE equity | Time to price preview | Time to classified headline |
+|---|---:|---:|
+| DIXON | 11.26 s | 10.99 s |
+| FEDERALBNK | 7.66 s | 7.36 s |
+| BANDHANBNK | 7.78 s | 8.17 s |
+| INDUSTOWER | 7.46 s | No trusted relevant RSS result |
+| GODREJPROP | 6.48 s | 6.75 s |
+| ASTRAL | 6.75 s | No trusted relevant RSS result |
+
+Five of six prices and three of four available classified headlines appeared within ten seconds. The Chrome harness measured from Enter to visible output and used a 24-second observation window. The price figures are labeled simulated producer previews. These results do not establish a ten-second guarantee.
+
+Chromium verified Dashboard, Analytics, Audit, and company-name result selection. Streamlit health returned HTTP 200 on loopback port 8501. `python -m fintel_v6.verify` returned 1 because the two-second Silver target failed. The supervisor remained running in detached simulation mode. Fourteen unit tests passed. Measurement artifacts are in `~/fintel-logs`, including `v6-browser-reconciled.jsonl`, `v6-final-sustained-summary.log`, `v6-priority-delta-reconciliation.log`, `v6-outbox-recovery.log`, and `v6-final-verify.log`.
+
+### Earlier Codespace measurements · 6 December 2026
 
 The Codespace exposed two logical CPUs, 7.8 GiB of RAM, no swap and approximately 18 GiB of free disk before validation. Cached-model standalone CPU timings measured during the integration run were 30.734 s cold and 89.1 ms warm for FinBERT, and 6.130 s cold and 54.1 ms warm for MiniLM. Cold timings include model initialization. MiniLM timing also includes importing Sentence Transformers.
 
@@ -141,4 +175,4 @@ Five-minute sliding / one-minute slide / ten-minute watermark implemented in Gol
 
 
 ## Complete dashboard profile (Codespaces)
-Stop preview mode before starting. The reference benchmark profile uses 4 cores and 16 GiB. Run `bash scripts/run-v6-complete.sh` with the existing storage and environment. The launcher selects a smaller Spark profile on machines with fewer cores and always retains all Nifty 50 subscriptions. The combined news and Gold serving query uses an independent checkpoint and can rebuild its SQL projections idempotently. Stock serving keeps its checkpoint because its SQL counters are additive. For a backlog-only run, set `V6_REPLAY_ONLY=true` when invoking `bash scripts/start-v6.sh`. The verifier reports persisted outputs and observed Silver timings for the latest run. Finalized results follow the event-time watermark, with a missing value in windows that have no matching news.
+Stop preview mode before starting. The reference benchmark profile uses 4 cores and 16 GiB. Run `bash scripts/run-v6-complete.sh` with the existing storage and environment. The launcher selects simulation mode and uses local[4] and a 3 GiB heap on the four-core profile. It uses smaller settings on machines with fewer cores. It retains all Nifty 50 subscriptions, enables previews, and advances Gold watermarks with clock records. A filesystem lock guards against a second Linux supervisor using the same mode and data directory. The combined news and Gold serving query uses an independent checkpoint and can rebuild its SQL projections idempotently. Stock serving keeps its checkpoint because its SQL counters are additive. For a backlog-only run, set `V6_REPLAY_ONLY=true` when invoking `bash scripts/start-v6.sh`. The verifier reports persisted outputs and observed Silver timings for the latest run. Finalized results follow the event-time watermark, with a missing value in windows that have no matching news.
