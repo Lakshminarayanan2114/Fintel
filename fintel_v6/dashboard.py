@@ -15,7 +15,20 @@ from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
 from fintel_v6.audit.log import record
 
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
-st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
+st.markdown("""<style>.block-container{padding-top:1.1rem;max-width:1700px}
+.stApp{background:#F5F7FA;color:#17263B}
+[data-testid="stMetric"]{background:white}
+[data-testid="stDataFrame"]{border:1px solid #DCE2E9;border-radius:5px}
+.news-panel{background:#fff;border:1px solid #DCE2E9;border-radius:5px;padding:8px 12px;max-height:420px;overflow:auto}
+.news-row{padding:8px 0;border-bottom:1px solid #E4E9EF;font-size:14px;line-height:1.4}
+.news-row:last-child{border:0}
+.news-row small{display:block;color:#64748B;font-size:12px}
+.news-row a{color:#235C96;text-decoration:none;font-weight:500}
+.news-row a:hover{text-decoration:underline}
+[data-baseweb="tab-list"]{gap:6px}
+[data-baseweb="tab"]{border:1px solid #DCE2E9;border-radius:14px;background:white;padding:4px 14px}
+[data-baseweb="tab"][aria-selected="true"]{background:#235C96;color:white}
+
 [data-testid="stMetric"]{border:1px solid #dbe4ee;padding:12px;border-radius:8px}
 [data-testid="stMetricLabel"]{font-size:14px} h1{font-size:1.8rem} h2{font-size:1.25rem}
 .market-overview dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem;margin:0 0 .5rem}
@@ -55,22 +68,30 @@ st.caption('GOLD V6 · NSE  |  5-minute windows · 1-minute slide · 10-minute w
 st.caption(('SIMULATION · GBM synthetic prices, not actual trades' if MODE=='sim' else 'LIVE · provider observations')+' · IST')
 if flag('V6_PREVIEW_ONLY'): st.warning('Diagnostic preview only: Silver and Gold are not running.')
 elif flag('V6_REPLAY_ONLY'): st.info('Backlog recovery only: new producers are stopped.')
-q=st.text_input('Search any NSE-listed equity',placeholder='RELIANCE, TCS, SUZLON…')
-if 'symbol' not in st.session_state: st.session_state.symbol='RELIANCE'
-if q.strip():
-    matches=registry(q)
-    exact=[r for r in matches if r['symbol'].casefold()==q.strip().casefold()]
-    if exact: chosen=exact[0]['symbol']
-    elif matches:
-        labels={r['symbol']:r['symbol']+' · '+r['name'] for r in matches}
-        chosen=st.selectbox('Matching securities',list(labels),format_func=labels.get,index=None,placeholder='Select company')
-    else: chosen=None; st.info('No matching listed equity.')
-    if chosen and st.session_state.get('activated')!=chosen:
-        started,perf=now(),time.perf_counter()
-        subscribe(chosen); st.session_state.symbol=chosen; st.session_state.activated=chosen
-        st.session_state.search_measure=dict(symbol=chosen,started=started,perf=perf,marks={},reported=False)
-        st.session_state.last_renew=time.monotonic()
-symbol=st.session_state.symbol
+symbol=st.session_state.get('symbol')
+def choose_company():
+    global symbol
+    q=st.text_input('Search any NSE-listed equity',placeholder='Enter ticker or company name',key='analytics_search')
+    if q.strip():
+        matches=registry(q)
+        exact=[r for r in matches if r['symbol'].casefold()==q.strip().casefold()]
+        if exact: chosen=exact[0]['symbol']
+        elif matches:
+            labels={r['symbol']:r['symbol']+' · '+r['name'] for r in matches}
+            chosen=st.selectbox('Matching securities',list(labels),format_func=labels.get,index=None)
+        else: chosen=None; st.info('No matching listed equity.')
+        if chosen and st.session_state.get('activated')!=chosen:
+            started,perf=now(),time.perf_counter()
+            subscribe(chosen)
+            st.session_state.symbol=chosen
+            st.session_state.activated=chosen
+            st.session_state.search_measure=dict(symbol=chosen,started=started,perf=perf,marks={},reported=False)
+            st.session_state.last_renew=time.monotonic()
+        symbol=chosen
+    else:
+        symbol=None
+    return symbol
+
 def search_mark(name,ready):
     measure=st.session_state.get('search_measure')
     if ready and measure and measure['symbol']==symbol and name not in measure['marks']:
@@ -251,57 +272,85 @@ def provisional_correlation():
 @st.fragment(run_every='3s')
 def company_overview():
     status_line()
-    st.subheader('Recent classified news')
-    selected_news=classified()
-    if selected_news:
-        table(selected_news)
-    with st.expander('Historical classified news'):
-        history=classified(historical=True)
-        if history: table(history)
-        else: st.caption('No historical classified news.')
-    with st.expander('Unclassified discovery'):
-        pending=discovery()
-        if pending: table(pending)
-        else: st.caption('No unclassified discovery.')
-    summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
-        recent AS (SELECT n.* FROM classified_news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
-        SELECT (SELECT count(*) FROM active) AS companies,
-        (SELECT count(*) FROM latest_market p JOIN active a USING(symbol) WHERE p.event_time>=now()-interval '30 seconds') AS fresh,
-        (SELECT max(p.processed_at) FROM latest_market p JOIN active a USING(symbol)) AS latest_processing,
-        count(*) FILTER(WHERE sentiment='positive') AS positive,count(*) FILTER(WHERE sentiment='negative') AS negative,
-        count(*) FILTER(WHERE sentiment='neutral') AS neutral FROM (SELECT DISTINCT ON(symbol) * FROM recent ORDER BY symbol,published_at DESC) latest""")[0]
-    c=st.columns(5)
-    for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh processed prices','Positive securities','Negative securities','Neutral securities')):
-        col.metric(label,summary[k])
-    st.caption('Latest price processing: '+fmt(summary['latest_processing'])+' · Distribution uses latest classified article per security.')
-    st.subheader('Market overview · active securities')
-    table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
-        counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
-        count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
-        FROM classified_news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
-        SELECT a.symbol,a.name,a.nifty50,m.price AS processed_price,m.event_time AS price_time,
-        CASE WHEN m.event_time>=now()-interval '30 seconds' THEN 'Processed' WHEN m.event_time IS NOT NULL THEN 'Stale'
-        WHEN ps.status='UNAVAILABLE' THEN 'Unavailable' ELSE 'Pending' END AS price_status,
-        coalesce(c.positive,0) AS positive,coalesce(c.negative,0) AS negative,coalesce(c.neutral,0) AS neutral,
-        round((100*(m.price/nullif(r.close,0)-1))::numeric,3) AS day_change_pct,
-        n.headline,n.sentiment,n.score,n.url,n.published_at,n.timestamp_source FROM a
-        LEFT JOIN counts c USING(symbol) LEFT JOIN latest_market m USING(symbol)
-        LEFT JOIN provider_status ps ON ps.symbol=a.symbol AND ps.kind='stock'
-        LEFT JOIN reference_prices r ON r.symbol=a.symbol
-        LEFT JOIN LATERAL(SELECT headline,sentiment,score,url,published_at,timestamp_source FROM classified_news WHERE symbol=a.symbol AND published_at>=now()-interval '24 hours' ORDER BY published_at DESC LIMIT 1)n ON true
-        ORDER BY a.nifty50 DESC,a.symbol"""))
-    st.subheader('Recent verified news · all companies')
-    rows=classified(True)
-    if rows: table(rows)
-    else: st.info('No classified news committed yet.')
-    st.subheader('Pending publisher verification · all companies')
-    rows=discovery(True)
-    if rows:
-        st.caption('Discovery-only records have no sentiment. RSS-reported publication times are not independently verified.')
-        table(rows)
-    else: st.caption('No pending discovery records.')
+    rows=cached("""WITH active AS (
+        SELECT s.symbol,s.name FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now()))
+        ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+""")
+        SELECT a.symbol,m.price AS price,
+        100*(m.price/nullif(r.close,0)-1) AS day_change_pct,
+        g.price_change_pct AS window_change_pct,n.sentiment,n.score,m.event_time AS price_time,
+        g.window_end,n.headline,n.url,n.published_at,n.timestamp_source
+        FROM active a LEFT JOIN latest_market m USING(symbol)
+        LEFT JOIN reference_prices r USING(symbol)
+        LEFT JOIN LATERAL(SELECT window_end,100*(close/nullif(open,0)-1) AS price_change_pct
+            FROM gold_stock WHERE symbol=a.symbol ORDER BY window_end DESC LIMIT 1)g ON true
+        LEFT JOIN LATERAL(SELECT sentiment,score,headline,url,published_at,timestamp_source FROM classified_news
+            WHERE symbol=a.symbol AND silver_projected_at IS NOT NULL
+            AND published_at>=now()-(%s*interval '1 hour')
+            ORDER BY published_at DESC LIMIT 1)n ON true
+        ORDER BY a.symbol""",(recent_limit(now()),))
+    cols=st.columns(4)
+    for col,label,value in zip(cols,('Tracked securities','Positive','Negative','Neutral'),
+        (len(rows),sum(r['sentiment']=='positive' for r in rows),sum(r['sentiment']=='negative' for r in rows),sum(r['sentiment']=='neutral' for r in rows))):
+        col.metric(label,value)
+    st.caption('Latest classified sentiment per security · '+str(sum(r['sentiment'] is None for r in rows))+' awaiting eligible news · Gold windows: 5 min / slide: 1 min / watermark: 10 min')
+    left,right=st.columns([7,3],gap='small')
+    with left:
+        st.subheader('Market overview')
+        df=frame(rows)
+        if not df.empty:
+            df=df[['symbol','price','day_change_pct','window_change_pct','sentiment','score']]
+            df.columns=['Ticker','Price (₹)','Day change %','5m Gold change %','Sentiment','FinBERT score']
+            def signed(v):
+                return 'color:#16805D' if pd.notna(v) and v>0 else 'color:#C44444' if pd.notna(v) and v<0 else ''
+            def sentiment_color(v):
+                return 'color:#16805D' if v=='positive' else 'color:#C44444' if v=='negative' else 'color:#A47725' if v=='neutral' else ''
+            styled=df.style.map(signed,subset=['Day change %','5m Gold change %']).map(sentiment_color,subset=['Sentiment']).format({'Price (₹)':'{:,.2f}','Day change %':'{:+.2f}%','5m Gold change %':'{:+.2f}%','FinBERT score':'{:+.3f}'},na_rep='—')
+            st.dataframe(styled,hide_index=True,width='stretch',height=420)
+        else: st.info('Waiting for active securities.')
+    with right:
+        st.subheader('Latest market news')
+        news=classified(True)
+        news=[n for n in news if n.get('silver_projected_at')]
+        render_news(news[:8])
+    st.subheader('Movement alerts and related news')
+    alerts=cached("""WITH movement AS (
+        SELECT symbol,(array_agg(open ORDER BY bar_start))[1] AS first_price,
+        (array_agg(close ORDER BY bar_start DESC))[1] AS last_price,max(last_event_time) AS price_time
+        FROM market_bars WHERE bar_start>=date_trunc('minute',now())-interval '4 minutes' GROUP BY symbol)
+        SELECT m.symbol,round((100*(m.last_price/nullif(m.first_price,0)-1))::numeric,3) AS change_pct,
+        m.last_price,m.price_time,n.headline,n.sentiment,n.score,n.url,n.published_at
+        FROM movement m LEFT JOIN LATERAL(SELECT headline,sentiment,score,url,published_at
+            FROM classified_news WHERE symbol=m.symbol AND silver_projected_at IS NOT NULL
+            AND published_at<=m.price_time AND available_at<=m.price_time ORDER BY published_at DESC LIMIT 1)n ON true
+        WHERE abs(100*(m.last_price/nullif(m.first_price,0)-1))>=0.1
+        ORDER BY abs(100*(m.last_price/nullif(m.first_price,0)-1)) DESC LIMIT 20""")
+    if alerts: table(alerts)
+    else: st.caption('No observed movement above the 0.1% alert threshold.')
+    st.subheader('Recent integrated Gold windows')
+    st.caption('5-minute interval · 1-minute slide · 10-minute watermark · finalized event-time results')
+    gold=cached("""SELECT symbol,window_start,window_end,close,price_change_pct,news_count,avg_sentiment
+        FROM gold_join ORDER BY window_end DESC LIMIT 50""")
+    if gold: table(gold)
+    else: st.caption('Waiting for finalized matched windows. Missing news is not neutral sentiment.')
+
+def render_news(rows):
+    if not rows:
+        st.caption('No classified news available yet.')
+        return
+    parts=[]
+    for n in rows:
+        headline=escape(str(n.get('headline') or ''))
+        url=str(n.get('url') or '')
+        if url.startswith(('https://','http://')):
+            headline=f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{headline}</a>'
+        label=str(n.get('sentiment') or 'Unclassified')
+        color={'positive':'#16805D','negative':'#C44444','neutral':'#A47725'}.get(label,'#64748B')
+        score=n.get('score')
+        score_text=f' | {score:+.3f}' if score is not None else ''
+        parts.append(f'<div class="news-row"><small>{escape(str(n.get("symbol") or symbol or ""))} · {escape(str(n.get("publisher") or "RSS"))}</small><div>{headline}</div><span style="color:{color}">● {escape(label.title())}{score_text}</span><small>Published: {fmt(n.get("published_at"))}</small></div>')
+    st.html('<div class="news-panel">'+''.join(parts)+'</div>')
+
 @st.fragment(run_every='3s')
 def analytics(hours):
     keepalive(); status_line()
@@ -317,6 +366,7 @@ def analytics(hours):
         ORDER BY sample_at DESC LIMIT 1)p ON true
         WHERE n.symbol=%s AND n.published_at>=now()-(%s*interval '1 hour')
         ORDER BY n.published_at DESC LIMIT 500""",(symbol,hours)))
+    search_mark('price_chart',not live.empty or not stock.empty)
     # Use one price axis. Place each article at publication time with the
     # preceding observed price (never extrapolate or invent a price).
     fig=go.Figure()
@@ -339,9 +389,14 @@ def analytics(hours):
                     hovertemplate='%{text}<br>Published %{x|%d %b %H:%M:%S} IST<br>Price ₹%{y:.2f}<br>Score %{customdata:.3f}<extra></extra>'))
     fig.update_yaxes(title='Price (₹)')
     fig.update_xaxes(title='Publication / price observation time (IST)')
-    if fig.data:
-        st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
-    else: st.info('No processed price observations in this interval.')
+    chart_col,news_col=st.columns([7,3],gap='small')
+    with chart_col:
+        if fig.data:
+            st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
+        else: st.info('No processed price observations in this interval.')
+    with news_col:
+        st.subheader('Latest news timeline')
+        render_news(classified()[:8])
     st.caption('News dots use the last processed price at or before publication (within 3 minutes). Articles without matching prices remain in the table. No separate sentiment axis.')
     st.subheader('Finalized Gold retrospective correlation · 5 min / 1 min slide / 10 min watermark')
     gold=frame(cached("""SELECT s.window_start,s.window_end,s.open,s.high,s.low,s.close,s.tick_count,s.volume,s.volatility,
@@ -412,14 +467,16 @@ def audit():
 try:
     if dashboard_tab.open:
         with dashboard_tab:
-            overview()
-            movement()
-            provisional_correlation()
             company_overview()
     elif analytics_tab.open:
         with analytics_tab:
-            hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=3)
-            analytics(hours)
+            if choose_company():
+                hours=st.radio('Time range',[0.25,0.5,1,24,168],format_func=lambda h:{.25:'15M',.5:'30M',1:'1H',24:'1D',168:'1W'}[h],horizontal=True,index=3)
+                overview()
+                analytics(hours)
+                provisional_correlation()
+            else:
+                st.info('Select a listed company to view its price, news and Gold correlation.')
     elif audit_tab.open:
         with audit_tab: audit()
 except Exception as exc:
