@@ -21,7 +21,7 @@ def record(stage,query_id,batch_id,start,started_perf,status='SUCCESS',input_cou
         watermark_dropped=details.pop('watermark_dropped',None),details=details)
     with db() as c:
         c.execute('INSERT INTO pending VALUES(?,?)',(attempt,json.dumps(payload,default=str)))
-    LOG.info('========== %s | %s | batch=%s input=%s output=%s duration=%.1fms %s ==========',stage.upper(),status,batch_id,input_count,output_count,elapsed,details)
+    LOG.info('========== %s | %s | batch=%s input=%s output=%s duration=%.1fms (%.3fs) %s ==========',stage.upper(),status,batch_id,input_count,output_count,elapsed,elapsed/1000,details)
     return elapsed
 def drain():
     with db() as c:
