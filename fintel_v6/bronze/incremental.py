@@ -117,7 +117,7 @@ def run(kind, stop):
             consumer.seek(tp,offset)
         atomic_json(state_path,state)
         LOG.info('PYTHON BRONZE %s resumed offsets=%s',kind,state['offsets'])
-        cap = int(os.getenv('PYTHON_BRONZE_MAX_RECORDS','5000'))
+        cap = max(1,int(os.getenv('PYTHON_BRONZE_NEWS_MAX_RECORDS','5000') if kind=='news' else os.getenv('PYTHON_BRONZE_MAX_RECORDS','5000')))
         while not stop.is_set():
             started,timer=now(),time.perf_counter()
             # Aggregate arrivals into a bounded interval instead of writing one
