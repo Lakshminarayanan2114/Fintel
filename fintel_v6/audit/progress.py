@@ -2,6 +2,7 @@ import json,time,logging
 from datetime import datetime,timezone
 from pyspark.sql.streaming import StreamingQueryListener
 from .log import record
+from ..common.settings import IST
 LOG=logging.getLogger(__name__)
 
 def kafka_backlog(sources):
@@ -49,7 +50,7 @@ class Progress(StreamingQueryListener):
             duplicate=sum(x.get('customMetrics',{}).get('numDroppedDuplicateRows',0) for x in state)
             record(name,p['id'],p['batchId'],start,time.perf_counter()-dur/1000,
                 input_count=count,output_count=sink if sink is not None and sink>=0 else None,
-                exact_duplicates=duplicate,watermark_dropped=dropped,watermark=p.get('eventTime',{}).get('watermark'),
+                exact_duplicates=duplicate,watermark_dropped=dropped,watermark=(datetime.fromisoformat(p['eventTime']['watermark'].replace('Z','+00:00')).astimezone(IST).strftime('%Y-%m-%d %H:%M:%S IST') if p.get('eventTime',{}).get('watermark') else None),
                 input_rate=p.get('inputRowsPerSecond'),process_rate=p.get('processedRowsPerSecond'),
                 kafka_backlog=kafka_backlog(p.get('sources',[])),
                 state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
