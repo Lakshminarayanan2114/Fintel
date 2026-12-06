@@ -32,11 +32,22 @@ def main():
         workers.append(thread)
         thread.start()
     try:
+        from .silver import committed_files
+        file_source=flag('V6_COMMITTED_FILE_SOURCE')
+        if file_source and not hybrid:
+            raise RuntimeError('Committed file source requires hybrid Bronze')
+        if not file_source and any((DATA/'checkpoints'/('committed_files_'+k)/'state.json').exists() for k in ('stock','news')):
+            raise RuntimeError('File-source checkpoints exist: retain V6_COMMITTED_FILE_SOURCE=true')
         if hybrid:
             from .bronze import incremental as raw
             from .gold import incremental as projection
             for kind in ('stock','news'):
                 raw.initialize(kind)
+            if file_source:
+                for kind in ('stock','news'):
+                    committed_files.initialize(kind)
+                for kind in ('stock','news'):
+                    worker(committed_files.run,kind)
             for kind in ('stock','news'):
                 worker(raw.run,kind)
         elif any((DATA/'checkpoints'/name/'state.json').exists() for name in
