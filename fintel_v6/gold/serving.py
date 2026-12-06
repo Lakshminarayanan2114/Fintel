@@ -276,6 +276,10 @@ def news_rows(c,rows,alert=True):
             cur.executemany('INSERT INTO news ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT(article_id,symbol) DO UPDATE SET '+updates,vals)
     if not alert:
         return len(rows)
+    if vals:
+        with c.cursor() as cur:
+            cur.executemany("""INSERT INTO news_silver_commits(symbol,article_id)
+                VALUES(%s,%s) ON CONFLICT DO NOTHING""",[(v[1],v[0]) for v in vals])
     # Fresh preliminary informational alert, not a trading recommendation.
     with c.cursor() as cur:
         cur.executemany("""INSERT INTO alerts(article_id,symbol,created_at,score,price,price_time,status)
