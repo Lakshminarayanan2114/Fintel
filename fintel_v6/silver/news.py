@@ -14,7 +14,7 @@ from ..audit.log import record
 from ..common.db import connect, query
 from ..common.outbox import Outbox
 from ..common.settings import DATA, SILVER_LIMIT_MS, now, flag
-from ..common.spark import append_arrow_transaction, ensure, lineage
+from ..common.spark import append_arrow_transaction, ensure, lineage, scheduler_pool
 from ..gold.serving import news_rows
 from .news_decisions import Decisions, validate
 
@@ -134,7 +134,9 @@ def prepare(s, stop=None):
                 return
             events = []
             bronze_times = {}
-            for raw in batch.select('topic', 'partition', 'offset', 'raw_payload', 'bronze_ingested_at').collect():
+            with scheduler_pool(batch.sparkSession,'news_path'):
+                raw_rows = batch.select('topic', 'partition', 'offset', 'raw_payload', 'bronze_ingested_at').collect()
+            for raw in raw_rows:
                 try:
                     event = json.loads(raw.raw_payload)
                     if not isinstance(event, dict):
