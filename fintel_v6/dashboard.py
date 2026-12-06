@@ -156,7 +156,7 @@ def latest_news(sym=None):
     return cached("""SELECT symbol,headline,publisher,url,published_at,available_at,sentiment,score,timestamp_source,silver_projected_at
         FROM classified_news WHERE silver_projected_at IS NOT NULL AND published_at>=now()-(%s*interval '1 hour')"""+
         (' AND symbol=%s' if sym else '')+' ORDER BY published_at DESC LIMIT 20',
-        (recent_limit(now()),sym) if sym else (recent_limit(now()),))
+        (720,sym) if sym else (recent_limit(now()),))
 def market():
     rows=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
       WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now()))
@@ -200,7 +200,7 @@ def analytics(hours):
     article=news[0] if news else {}
     search_mark('processed_price',latest['event_time'] is not None and (now()-latest['event_time']).total_seconds()<=30)
     search_mark('committed_news',bool(news))
-    html(status()+cards([('Latest window price',('₹'+number(latest['close'],'price')) if latest['close'] is not None else '—',''),
+    html(status()+cards([('Latest processed price',('₹'+number(latest['price'],'price')) if latest['price'] is not None else '—',''),
        ('5m window change',number(latest['win_pct'],'pct'),signed(latest['win_pct'])),
        ('Latest news sentiment',str(article.get('sentiment') or '—').title(),sentiment(article.get('sentiment'))),
        ('FinBERT score',number(article.get('score'),'score'),'')])+
@@ -278,7 +278,14 @@ def analytics(hours):
             else: st.caption('Waiting for processed stock observations.')
             st.caption('Gold: 5m / 1m slide / 10m watermark · Recent minute prices are provisional')
             st.caption('Drag or use the history slider · '+str(sum(r['marker_price'] is not None for r in articles))+' matched news events · Dots positioned on chart line')
-    with right: html(news_panel(news,'Latest news timeline'))
+    with right:
+        html(news_panel(news,'Latest news timeline'))
+        if not news:
+            provider=cached("SELECT status,detail,updated_at FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
+            if provider:
+                st.caption('News provider: '+str(provider[0]['status'])+' · '+str(provider[0]['detail']))
+            else:
+                st.caption('News request pending')
     search_mark('price_chart',not series.empty or not provisional_series.empty)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
