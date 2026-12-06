@@ -85,12 +85,15 @@ def run_source(kind, source, stop):
         atomic_json(state_path,dict(table_id=table_id,next_version=version))
     persist()
     LOG.info('PYTHON SERVING %s next Delta version=%d',kind,version)
+    next_check=0.0
     while not stop.is_set():
         file=source/'_delta_log'/f'{version:020d}.json'
         if not file.exists():
-            table.update_incremental()
-            if table.version()>=version:
-                raise RuntimeError('Required Delta commit unavailable: '+str(file))
+            if time.monotonic()>=next_check:
+                table.update_incremental()
+                next_check=time.monotonic()+5
+                if table.version()>=version and not file.exists():
+                    raise RuntimeError('Required Delta commit unavailable: '+str(file))
             stop.wait(.25)
             continue
         started,timer=now(),time.perf_counter()
