@@ -33,6 +33,7 @@ def committed_version(checkpoint, qid, source):
     if query('SELECT 1 FROM serving_commits WHERE query_id=%s AND batch_id>%s LIMIT 1',(qid,bid)):
         raise RuntimeError('Unacknowledged Spark serving transaction; run old profile to recover first')
     offset=json.loads((checkpoint/'offsets'/str(bid)).read_text().splitlines()[2])
+    # Spark Delta BASE_INDEX is -100 (older versions use -1).
     if offset.get('isStartingVersion') or offset.get('index') not in (-1,-100):
         raise RuntimeError('Serving checkpoint is not at a complete Delta version boundary')
     table=DeltaTable(str(source))
