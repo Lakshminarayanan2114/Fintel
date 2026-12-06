@@ -4,7 +4,9 @@ from ..common.spark import delta_sink,ensure
 SCHEMA='kind string,symbol string,event_id string,price double,volume double,volume_kind string,event_time string,fetched_at string,source string,timestamp_quality string,mode string,control boolean,snapshot boolean'
 def build(raw):
     d=raw.withColumn('d',F.from_json('raw_payload',SCHEMA)).select('topic','partition','offset','bronze_ingested_at','raw_payload','d.*')
-    d=d.withColumn('event_time',F.to_timestamp('event_time')).withColumn('fetched_at',F.to_timestamp('fetched_at'))
+    for name in ('event_time','fetched_at'):
+        value=F.col(name)
+        d=d.withColumn(name,F.when(value.rlike(r'(?:Z|[+-][0-9]{2}:[0-9]{2})$'),F.try_to_timestamp(value)))
     valid=(F.col('event_id').isNotNull() & F.col('symbol').isNotNull() & F.col('event_time').isNotNull() &
         F.col('fetched_at').isNotNull() & ((F.col('control')==True) | ((F.col('mode')==MODE)&(F.col('price')>0)&~F.isnan('price')&(F.col('price')<float('inf')))))
     return d.withColumn('valid',F.coalesce(valid,F.lit(False)))

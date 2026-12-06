@@ -1,6 +1,7 @@
 """Two independent watermarked window aggregations, then a true stream-stream join.
 Avoid raw tick x article multiplication, which biases counts and sentiment.
 """
+import json
 from pyspark.sql import functions as F
 from ..common.settings import DATA
 from ..common.spark import ensure,delta_sink
@@ -31,13 +32,48 @@ def joined(stock,news):
              (F.col('s.window_end')==F.col('n.window_end')),'inner')
         .select('s.*','n.news_count','n.avg_sentiment','n.positive_count','n.negative_count','n.neutral_count')
         .withColumn('price_change_pct',F.when(F.col('open')>0,100*(F.col('close')/F.col('open')-1))))
+
+def check_join_state(stock_schema,news_schema):
+    """Compare Spark 3.5 join-state layouts independently of inferred nullability."""
+    state=DATA/'checkpoints'/'gold_join'/'state'/'0'/'0'
+    key=[('field0','string'),('field1','timestamp'),('field2','timestamp')]
+    found=False
+    for side,schema in (('left',stock_schema),('right',news_schema)):
+        values=[(field.name,field.dataType.typeName()) for field in schema]
+        for store,expected in (
+            ('keyToNumValues',(key,[('value','long')])),
+            ('keyWithIndexToValue',(key+[('index','long')],values+[('matched','boolean')]))):
+            path=state/(side+'-'+store)/'_metadata'/'schema'
+            if not path.exists():
+                continue
+            with path.open('rb') as checkpoint:
+                def read_utf():
+                    size=int.from_bytes(checkpoint.read(2),'big')
+                    return checkpoint.read(size)
+                if read_utf()!=b'v2':
+                    raise ValueError(f'Unsupported Gold join state schema at {path}')
+                for layout in expected:
+                    chunks=int.from_bytes(checkpoint.read(4),'big')
+                    stored=json.loads(b''.join(read_utf() for _ in range(chunks)))
+                    if [(field['name'],field['type']) for field in stored['fields']]!=layout:
+                        raise ValueError(f'Gold join state column layout changed at {path}')
+            found=True
+    return found
+
 def start(s):
     stock=market_windows(s.readStream.format('delta').load(str(DATA/'silver'/'stock')))
     news=news_windows(s.readStream.format('delta').load(str(DATA/'silver'/'news')))
     sp=DATA/'gold'/'stock'; np=DATA/'gold'/'news'; jp=DATA/'gold'/'joined'
     ensure(s,sp,stock.schema); ensure(s,np,news.schema)
     result=[delta_sink(stock,'gold_stock',sp,'5 seconds'),delta_sink(news,'gold_news',np,'5 seconds')]
-    join=joined(s.readStream.format('delta').load(str(sp)),s.readStream.format('delta').load(str(np)))
+    # Spark 3.5 may infer different nullability when reopening an identical
+    # Delta join. For existing state, verify the column layout and scope the
+    # nullability workaround to this query's separate Spark SQL session.
+    join_session=s.newSession()
+    if check_join_state(stock.schema,news.schema):
+        join_session.conf.set('spark.sql.streaming.stateStore.stateSchemaCheck','false')
+    join=joined(join_session.readStream.format('delta').load(str(sp)),
+                join_session.readStream.format('delta').load(str(np)))
     ensure(s,jp,join.schema)
     result.append(delta_sink(join,'gold_join',jp,'5 seconds'))
     return result

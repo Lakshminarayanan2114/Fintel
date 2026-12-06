@@ -60,3 +60,23 @@ def test_news_discovery_policy_and_query():
     assert discovery_status(dict(e,publisher_url='https://reuters.com'),['Reliance Industries Limited'])=='TRUSTED_PENDING'
     assert discovery_status(dict(e,publisher_url='https://reddit.com'),['Reliance Industries Limited']) is None
     assert discovery_status(e,['TCS']) is None
+
+
+def test_kafka_backlog_uses_offsets_after_consumption():
+    from fintel_v6.audit.progress import kafka_backlog
+    source=dict(description='KafkaV2[Subscribe[stocks]]',endOffset={'stocks':{'0':12,'1':8}},
+                latestOffset='{"stocks":{"0":20,"1":8}}')
+    assert kafka_backlog([source])==8
+    assert kafka_backlog([dict(source,latestOffset=None)]) is None
+
+
+def test_inline_pandas_udf_skips_noncanonical_rows(monkeypatch):
+    import pandas as pd
+    from fintel_v6.silver import models
+    def predict(texts):
+        assert texts==['Stock rises']
+        return [dict(sentiment='positive',positive=.8,negative=.1,neutral=.1,score=.7)]
+    monkeypatch.setattr(models,'finbert',predict)
+    out=models.classify.func(pd.Series([None,'Stock rises',None]))
+    assert out.iloc[1]['score']==.7
+    assert out.iloc[[0,2]].isna().all().all()

@@ -15,14 +15,15 @@ class Outbox:
     def put(self,topic,events):
         with self.db() as c:
             for e in events:
-                # News exact delivery identity includes company mapping. Stock
-                # publication id distinct from market observation id.
+                # Delivery identity includes the fetch so Bronze keeps each
+                # upstream observation and Silver can measure exact duplicates.
                 ident=e.get('publication_id') or e.get('delivery_id') or uuid.uuid4().hex
                 if e['kind']=='news' and not e.get('control'):
-                    ident=e['article_id']+':'+e['symbol']
+                    ident=e['article_id']+':'+e['symbol']+':'+e['fetched_at']
                     if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
                 c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],json.dumps(e,default=str)))
-            c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
+            if self.kind=='news':
+                c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
     def send_loop(self,stop):
         producer=None; last=time.monotonic(); sent=0; batch=0; started=now(); perf=time.perf_counter()
         try:

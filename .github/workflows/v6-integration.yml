@@ -14,6 +14,8 @@ jobs:
     env:
       FINTEL_CI_FIXTURE: 'true'
       FINTEL_V6_DATA: /tmp/fintel-ci-fixture
+      V6_STOCK_TOPIC: fintel-ci-stock
+      V6_NEWS_TOPIC: fintel-ci-news
       POSTGRES_DB: fintel_ci
       POSTGRES_USER: fintel
       POSTGRES_PASSWORD: fixture_only_password

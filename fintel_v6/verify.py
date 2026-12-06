@@ -8,8 +8,8 @@ def main():
     if not runs:
         print("NO RUN"); return 1
     r=runs[0]; run=r['run_id']; print('RUN',run,MODE,r['status'],r['started_at'])
-    stages=query("""SELECT stage,count(*) AS batches,coalesce(sum(input_count),0) AS inputs,
-        coalesce(sum(output_count),0) AS outputs,round(avg(duration_ms)::numeric,1) AS mean_ms,
+    stages=query("""SELECT stage,count(*) AS batches,sum(input_count) AS inputs,
+        sum(output_count) AS outputs,round(avg(duration_ms)::numeric,1) AS mean_ms,
         round(percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms)::numeric,1) AS p95_ms,
         round(max(duration_ms)::numeric,1) AS max_ms,count(*) FILTER(WHERE duration_ms>=2000) AS over_2s
         FROM batch_audit WHERE run_id=%s AND status='SUCCESS' GROUP BY stage ORDER BY stage""",(run,))
@@ -33,11 +33,19 @@ def main():
     # Evaluate nonempty Silver trigger batches only; no-input microbatches are not evidence of SLA.
     silver=query("""SELECT stage,count(*) AS n,round(percentile_cont(.95) WITHIN GROUP(ORDER BY duration_ms)::numeric,1) AS p95_ms,
         count(*) FILTER(WHERE duration_ms>=2000) AS violations FROM batch_audit
-        WHERE run_id=%s AND status='SUCCESS' AND input_count>0 AND stage IN ('silver_stock','silver_news_trigger')
+        WHERE run_id=%s AND status='SUCCESS' AND input_count>0
+        AND stage IN ('silver_stock','silver_news','silver_news_trigger')
         GROUP BY stage""",(run,))
     for s in silver: print('SILVER SLA',dict(s))
-    passed=len(silver)==2 and all(x['violations']==0 and x['n']>=10 for x in silver)
+    passed=len(silver)==3 and all(x['violations']==0 and x['n']>=10 for x in silver)
     print('SILVER SLA:', 'PASS (observed batches)' if passed else 'NOT ESTABLISHED / FAIL')
+    lag=query("""SELECT DISTINCT ON (stage) stage,(details->>'kafka_backlog')::bigint AS records,completed_at
+        FROM batch_audit WHERE run_id=%s AND details->>'kafka_backlog' IS NOT NULL
+        ORDER BY stage,audit_id DESC""",(run,))
+    print('KAFKA BACKLOG',lag or 'unavailable')
+    rate=query("""SELECT sum(input_count)*1000/nullif(sum(duration_ms),0) AS ticks_per_second
+        FROM batch_audit WHERE run_id=%s AND stage='producer_stock' AND status='SUCCESS'""",(run,))[0]
+    print('KAFKA PRODUCER ACKNOWLEDGMENTS PER SECOND',rate['ticks_per_second'])
     print('Note: search-to-browser latency and matched late-news windows require controlled end-to-end tests.')
     return 0 if passed else 1
 if __name__=='__main__': sys.exit(main())

@@ -16,8 +16,8 @@ DATA=Path(os.getenv('FINTEL_V6_DATA',str(ROOT/'.fintel-v6'))).resolve()/MODE
 DATA.mkdir(parents=True,exist_ok=True)
 BROKER=os.getenv('KAFKA_BROKER','127.0.0.1:9092')
 # Exact spec names for live; isolated simulation topics.
-STOCK_TOPIC='market-ticks' if LIVE else 'market-ticks-sim'
-NEWS_TOPIC='raw-news-events' if LIVE else 'raw-news-events-sim'
+STOCK_TOPIC=os.getenv('V6_STOCK_TOPIC','market-ticks' if LIVE else 'market-ticks-sim')
+NEWS_TOPIC=os.getenv('V6_NEWS_TOPIC','raw-news-events' if LIVE else 'raw-news-events-sim')
 SCHEMA='fintel_v6_'+MODE
 DSN=os.getenv('DATABASE_URL','')
 RUN=os.getenv('FINTEL_RUN_ID','manual')

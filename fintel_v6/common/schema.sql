@@ -4,6 +4,7 @@ ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS lease_until timestamptz NOT N
 CREATE TABLE IF NOT EXISTS provider_status(symbol text REFERENCES securities(symbol), kind text NOT NULL, status text NOT NULL, detail text, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(symbol,kind));
 CREATE TABLE IF NOT EXISTS reference_prices(symbol text PRIMARY KEY, session_date date NOT NULL, open double precision NOT NULL, close double precision NOT NULL, fetched_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS latest_market(symbol text PRIMARY KEY, event_id text NOT NULL, event_time timestamptz NOT NULL, fetched_at timestamptz NOT NULL, price double precision NOT NULL, volume double precision, source text NOT NULL, mode text NOT NULL);
+ALTER TABLE latest_market ADD COLUMN IF NOT EXISTS processed_at timestamptz;
 CREATE TABLE IF NOT EXISTS market_bars(symbol text NOT NULL, bar_start timestamptz NOT NULL, bar_end timestamptz NOT NULL, open double precision NOT NULL, high double precision NOT NULL, low double precision NOT NULL, close double precision NOT NULL, tick_count bigint NOT NULL, volume double precision, PRIMARY KEY(symbol,bar_start));
 ALTER TABLE market_bars ADD COLUMN IF NOT EXISTS first_event_time timestamptz;
 ALTER TABLE market_bars ADD COLUMN IF NOT EXISTS last_event_time timestamptz;

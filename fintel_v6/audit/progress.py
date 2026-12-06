@@ -2,8 +2,25 @@ import json,time,logging
 from datetime import datetime,timezone
 from pyspark.sql.streaming import StreamingQueryListener
 from .log import record
-from ..common.settings import DATA
 LOG=logging.getLogger(__name__)
+
+def kafka_backlog(sources):
+    lag=[]
+    for source in sources:
+        if not source.get('description','').startswith('Kafka'):
+            continue
+        end=source.get('endOffset')
+        latest=source.get('latestOffset')
+        end=json.loads(end) if isinstance(end,str) else end
+        latest=json.loads(latest) if isinstance(latest,str) else latest
+        if not end or not latest:
+            continue
+        lag.extend(max(0,value-end[topic][partition])
+                   for topic,partitions in latest.items()
+                   for partition,value in partitions.items()
+                   if partition in end.get(topic,{}))
+    return sum(lag) if lag else None
+
 class Progress(StreamingQueryListener):
     def onQueryStarted(self,event):
         LOG.info('QUERY START %s %s',event.name,event.id)
@@ -20,9 +37,6 @@ class Progress(StreamingQueryListener):
             if not count and not p.get('stateOperators'): return
             if name=='silver_news':
                 name='silver_news_trigger'
-                if count and dur>=2000:
-                    latch=DATA/'semantic-disabled.txt'
-                    if not latch.exists(): latch.write_text('Spark full trigger exceeded 2000ms: '+str(dur))
             state=p.get('stateOperators',[])
             sink=p.get('sink',{}).get('numOutputRows')
             dropped=sum(x.get('numRowsDroppedByWatermark',0) for x in state)
@@ -32,6 +46,7 @@ class Progress(StreamingQueryListener):
                 input_count=count,output_count=sink if sink is not None and sink>=0 else None,
                 exact_duplicates=duplicate,watermark_dropped=dropped,watermark=p.get('eventTime',{}).get('watermark'),
                 input_rate=p.get('inputRowsPerSecond'),process_rate=p.get('processedRowsPerSecond'),
+                kafka_backlog=kafka_backlog(p.get('sources',[])),
                 state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
                 within_spec=dur<2000 if name in ('silver_stock','silver_news_trigger') else None)
         except Exception:

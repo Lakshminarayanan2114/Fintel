@@ -8,6 +8,7 @@ from .audit.progress import Progress
 LOG=logging.getLogger(__name__)
 def main():
     log_setup(); stop=threading.Event()
+    logging.getLogger('py4j').setLevel(logging.WARNING)
     def install_handlers():
         for sig in (signal.SIGTERM,signal.SIGINT)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()):
             signal.signal(sig,lambda *_:stop.set())

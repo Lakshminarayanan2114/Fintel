@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import timedelta
 import numpy as np
 from ..common.settings import DATA,flag,now
+from .models import model_device
 LOG=logging.getLogger(__name__)
 def financial_signature(text):
     # Conservative guard against reusing sentiment for changed numeric facts or negation.
@@ -30,7 +31,7 @@ class SemanticIndex:
             from sentence_transformers import SentenceTransformer
             torch.set_num_threads(int(os.getenv('NLP_CPU_THREADS','2')))
             faiss.omp_set_num_threads(1)
-            self.model=SentenceTransformer(os.getenv('MINILM_PATH','sentence-transformers/all-MiniLM-L6-v2'),device='cpu')
+            self.model=SentenceTransformer(os.getenv('MINILM_PATH','sentence-transformers/all-MiniLM-L6-v2'),device=model_device())
             self.model.encode(['Financial market warmup'],normalize_embeddings=True,show_progress_bar=False)
         except Exception as exc:
             self.disable('MiniLM/FAISS initialization: '+type(exc).__name__)

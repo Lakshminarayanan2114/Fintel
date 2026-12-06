@@ -23,7 +23,7 @@ def run(kind,stop):
     # Separate reserved priority workers keep new searches out of NIFTY prefetch backlog.
     normal=concurrent.futures.ThreadPoolExecutor(max_workers=4)
     priority=concurrent.futures.ThreadPoolExecutor(max_workers=2)
-    jobs={}; last={}; seen_request={}; cache={}; seq={}; rows=[]; last_registry=0; last_sub=0; last_clock=0
+    jobs={}; last={}; seen_request={}; cache={}; seq={}; published_observations={}; rows=[]; last_sub=0; last_clock=0
     run_id=uuid.uuid4().hex; next_registry=0
     cache_lock=threading.Lock()
     # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
@@ -37,7 +37,9 @@ def run(kind,stop):
                     for sym,state in list(cache.items()):
                         seq[sym]=seq.get(sym,0)+1
                         if LIVE:
-                            event=dict(state); event['snapshot']=True
+                            event=dict(state)
+                            event['snapshot']=published_observations.get(sym)==event['event_id']
+                            published_observations[sym]=event['event_id']
                         else:
                             event=state.next(sym,run_id,seq[sym],t)
                         event['publication_id']=stable(run_id,sym,seq[sym])
@@ -103,7 +105,7 @@ def run(kind,stop):
             # Cap queued fetches: prioritize new requests over scheduled refresh.
             for row in sorted(rows,key=lambda r:(r['leased'],r['requested_at']),reverse=True):
                 sym=row['symbol']; request=row['requested_at']
-                urgent=(sym in seen_request and request>seen_request[sym]) or (not row['nifty50'] and sym not in seen_request) or (sym not in seen_request and row['leased'])
+                urgent=row['leased'] and (sym not in seen_request or request>seen_request[sym])
                 if sym in jobs or (not urgent and mono-last.get(sym,-1e9)<interval): continue
                 if kind=='stock' and not LIVE and sym in cache: continue
                 if not urgent and sum(not j[4] for j in jobs.values())>=4: continue

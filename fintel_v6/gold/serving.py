@@ -1,11 +1,9 @@
-"""Idempotent PostgreSQL projection of committed Delta batches.
-A disconnected database leaves the streaming checkpoint uncommitted; the
-supervisor restarts the engine and retries. Gold Delta remains authoritative.
-"""
+"""Idempotent PostgreSQL projection with bounded retries for disconnects."""
 import logging,time,os
 from datetime import timezone
-from pyspark.sql import functions as F, Row
-from ..common.settings import DATA,now,MODE
+from psycopg import InterfaceError, OperationalError
+from pyspark.sql import functions as F
+from ..common.settings import DATA,now
 from ..common.db import connect
 from ..common.spark import lineage
 from ..audit.log import record
@@ -20,32 +18,46 @@ def bulk(c,table,cols,rows,keys):
     updates=','.join(k+'=excluded.'+k for k in cols if k not in keys)
     with c.cursor() as cur:
         cur.executemany('INSERT INTO '+table+' ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT ('+','.join(keys)+') DO UPDATE SET '+updates,rows)
-def start(s,name,source,handler):
+def commit_batch(qid,bid,write):
+    for delay in (1,2,4,None):
+        try:
+            with connect() as c:
+                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
+                if not lock.rowcount: return None
+                return write(c)
+        except (OperationalError,InterfaceError) as exc:
+            if delay is None: raise
+            LOG.warning('PostgreSQL serving batch %s/%s retry in %ss: %s',qid,bid,delay,type(exc).__name__)
+            time.sleep(delay)
+
+def start_stock(s):
+    name='serving_stock'
+    source=DATA/'silver'/'stock'
     qid=lineage(name)
     def process(batch,bid):
         started=now(); perf=time.perf_counter()
         try:
-            with connect() as c:
-                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
-                if not lock.rowcount: return
-                output=handler(c,batch)
-            record(name,qid,bid,started,perf,output_count=output)
+            rows=stock_rows(batch)
+            output=commit_batch(qid,bid,lambda c:stock(c,rows))
+            if output is not None: record(name,qid,bid,started,perf,output_count=output)
         except Exception as exc:
             record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
             raise
     return (s.readStream.format('delta').load(str(source)).writeStream.queryName(name)
         .foreachBatch(process).outputMode('append').option('checkpointLocation',str(DATA/'checkpoints'/name))
         .trigger(processingTime=os.getenv('SERVING_TRIGGER','2')+' seconds').start())
-def stock(c,batch):
+def stock_rows(batch):
     df=batch.where('NOT control').withColumn('bar',F.window('event_time','1 minute'))
     # A single aggregation for latest quote and minute chart OHLC. No tick-by-tick SQL writes.
-    rows=(df.groupBy('symbol','bar')
+    return (df.groupBy('symbol','bar')
         .agg(F.min_by('price','event_time').alias('open'),F.max_by('price','event_time').alias('close'),
              F.min('price').alias('low'),F.max('price').alias('high'),F.count('*').alias('tick_count'),
              F.min('event_time').alias('first_event_time'),F.max('event_time').alias('last_event_time'),
              F.sum(F.when(F.col('volume_kind')=='trade',F.col('volume'))).alias('volume'),
              F.max_by(F.struct('event_id','event_time','fetched_at','price','source','volume','mode'),'event_time').alias('last'))
         .collect())
+
+def stock(c,rows):
     with c.cursor() as cur:
         cur.executemany("""INSERT INTO market_bars(symbol,bar_start,bar_end,open,high,low,close,tick_count,volume,first_event_time,last_event_time) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(symbol,bar_start) DO UPDATE SET high=greatest(market_bars.high,excluded.high),
@@ -57,10 +69,11 @@ def stock(c,batch):
             volume=CASE WHEN market_bars.volume IS NULL AND excluded.volume IS NULL THEN NULL
                 ELSE coalesce(market_bars.volume,0)+coalesce(excluded.volume,0) END""",
             [(r.symbol,timestamp(r.bar.start),timestamp(r.bar.end),r.open,r.high,r.low,r.close,r.tick_count,r.volume,timestamp(r.first_event_time),timestamp(r.last_event_time)) for r in rows])
-        cur.executemany("""INSERT INTO latest_market(symbol,event_id,event_time,fetched_at,price,volume,source,mode)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(symbol) DO UPDATE SET event_id=excluded.event_id,
+        cur.executemany("""INSERT INTO latest_market(symbol,event_id,event_time,fetched_at,price,volume,source,mode,processed_at)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,statement_timestamp()) ON CONFLICT(symbol) DO UPDATE SET event_id=excluded.event_id,
             event_time=excluded.event_time,fetched_at=excluded.fetched_at,price=excluded.price,volume=excluded.volume,
-            source=excluded.source,mode=excluded.mode WHERE excluded.event_time>=latest_market.event_time""",
+            source=excluded.source,mode=excluded.mode,processed_at=excluded.processed_at
+            WHERE excluded.event_time>=latest_market.event_time""",
             [(r.symbol,r.last.event_id,timestamp(r.last.event_time),timestamp(r.last.fetched_at),r.last.price,r.last.volume,r.last.source,r.last.mode) for r in rows])
         # Sample the latest observation of each symbol in this microbatch.
         cur.executemany("""INSERT INTO market_samples VALUES(%s,date_trunc('second',%s::timestamptz),%s,%s)
@@ -114,12 +127,12 @@ def combined(s):
             rows=batch.collect()
             groups={k:[] for k in ('news','gold_stock','gold_join')}
             for row in rows: groups[row['_kind']].append(row)
-            with connect() as c:
-                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
-                if not lock.rowcount: return
+            def write(c):
                 news_rows(c,groups['news'])
                 for k,cols in (('gold_stock',STOCK),('gold_join',JOIN)):
                     bulk(c,k,cols,[tup(r,cols) for r in groups[k]],('symbol','window_start'))
+                return True
+            if not commit_batch(qid,bid,write): return
             for kind,items in groups.items():
                 record('serving_'+kind,qid,bid,started,perf,output_count=len(items),combined_projection=True)
         except Exception as exc:
@@ -130,4 +143,4 @@ def combined(s):
         .trigger(processingTime=os.getenv('NEWS_GOLD_SERVING_TRIGGER','3')+' seconds').start())
 
 def all_queries(s):
-    return [start(s,'serving_stock',DATA/'silver'/'stock',stock),combined(s)]
+    return [start_stock(s),combined(s)]

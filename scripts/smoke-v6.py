@@ -7,11 +7,15 @@ if os.getenv('FINTEL_CI_FIXTURE')!='true' or os.getenv('CI')!='true':
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from kafka import KafkaProducer
 from kafka.admin import KafkaAdminClient,NewTopic
-from fintel_v6.common.settings import BROKER,DATA,MODE,STOCK_TOPIC,NEWS_TOPIC,now
+from psycopg.conninfo import conninfo_to_dict
+from fintel_v6.common.settings import BROKER,DATA,DSN,MODE,STOCK_TOPIC,NEWS_TOPIC,now
 from fintel_v6.common.db import migrate,execute,query
 from fintel_v6.common.providers import Simulator,stable
 from fintel_v6.audit.log import loop
-assert MODE=='sim' and 'ci-fixture' in str(DATA),DATA
+if (MODE!='sim' or 'ci-fixture' not in DATA.parent.name
+        or not conninfo_to_dict(DSN).get('dbname','').startswith('fintel_ci')
+        or not all(t.startswith('fintel-ci-') for t in (STOCK_TOPIC,NEWS_TOPIC))):
+    raise SystemExit('Use isolated fixture topics, data directory and PostgreSQL database.')
 
 def retry(fn,seconds=120):
     deadline=time.monotonic()+seconds
@@ -32,9 +36,20 @@ retry(migrate); retry(topics)
 execute("INSERT INTO securities(symbol,name,nifty50,aliases) VALUES('TESTFIN','Test Finance',true,ARRAY['TESTFIN','Test Finance'])")
 stop=threading.Event()
 audit=threading.Thread(target=loop,args=(stop,),daemon=True); audit.start()
-logpath=Path('fintel-ci-engine.log')
-with logpath.open('w') as log:
-    engine=subprocess.Popen([sys.executable,'-m','fintel_v6.engine'],stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+logpath=Path(os.getenv('FINTEL_FIXTURE_LOG','fintel-ci-engine.log'))
+def launch():
+    with logpath.open('a') as log:
+        return subprocess.Popen([sys.executable,'-m','fintel_v6.engine'],stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+def shutdown(engine):
+    if engine.poll() is None:
+        engine.terminate()
+        try: engine.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            os.killpg(engine.pid,signal.SIGKILL); engine.wait()
+            raise RuntimeError('Engine graceful shutdown timed out')
+    if engine.returncode != 0:
+        raise RuntimeError('Engine exited with status '+str(engine.returncode))
+engine=launch()
 def wait_for(label,condition,seconds=360):
     deadline=time.monotonic()+seconds
     while time.monotonic()<deadline:
@@ -47,7 +62,8 @@ def count(sql):
     return query(sql)[0]['n']
 producer=None
 try:
-    wait_for('all streaming queries started',lambda:'STREAMING QUERIES STARTED' in logpath.read_text(errors='replace'))
+    startup_marker='STREAMING QUERIES STARTED'
+    wait_for('all streaming queries started',lambda:startup_marker in logpath.read_text(errors='replace'))
     producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',value_serializer=lambda x:json.dumps(x).encode())
     base=now().replace(second=0,microsecond=0)-timedelta(minutes=30)
     sim=Simulator({'open':100,'close':101},42)
@@ -57,9 +73,11 @@ try:
         for kind,topic in [('stock',STOCK_TOPIC),('news',NEWS_TOPIC)]:
             x=t.isoformat()
             send(topic,dict(kind=kind,symbol='__CLOCK__',event_id=stable(kind,x),article_id=stable(kind,x),event_time=x,published_at=x,fetched_at=x,control=True,mode=MODE))
+    ticks=[]
     for i in range(10):
         t=base+timedelta(minutes=1,seconds=i)
-        send(STOCK_TOPIC,sim.next('TESTFIN','ci',i,t))
+        ticks.append(sim.next('TESTFIN','ci',i,t))
+        send(STOCK_TOPIC,ticks[-1])
     clock(base+timedelta(minutes=5))
     wait_for('stock reached PostgreSQL',lambda:count("SELECT count(*) AS n FROM latest_market WHERE symbol='TESTFIN'")==1)
     wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark'<>'1970-01-01T00:00:00.000Z'")>0)
@@ -67,16 +85,23 @@ try:
     article=dict(kind='news',symbol='TESTFIN',article_id='ci-late-article',headline='Test Finance reports strong quarterly profits',raw_text='Test Finance profits rose strongly',publisher='Reuters',publisher_url='https://www.reuters.com',url='https://www.reuters.com/',published_at=t.isoformat(),fetched_at=(t+timedelta(minutes=4)).isoformat(),control=False)
     send(NEWS_TOPIC,article)
     wait_for('four-minute-late article classified and link committed',lambda:count("SELECT count(*) AS n FROM news WHERE article_id='ci-late-article' AND sentiment IN ('positive','neutral','negative') AND url IS NOT NULL")==1)
+    shutdown(engine)
+    previous_starts=logpath.read_text(errors='replace').count(startup_marker)
+    engine=launch()
+    wait_for('same streaming checkpoints restarted',lambda:logpath.read_text(errors='replace').count(startup_marker)>previous_starts)
+    send(STOCK_TOPIC,ticks[-1])
+    send(NEWS_TOPIC,article)
     clock(base+timedelta(minutes=25))
     wait_for('finalized Gold stock windows',lambda:count("SELECT count(*) AS n FROM gold_stock WHERE symbol='TESTFIN'")>0)
-    wait_for('actual Gold matched stock and news window',lambda:count("SELECT count(*) AS n FROM gold_join WHERE symbol='TESTFIN' AND news_count>0 AND avg_sentiment IS NOT NULL")>0)
+    wait_for('five matched Gold windows with exact counts after restart and replay',
+             lambda:count("""SELECT count(*) AS n FROM gold_join WHERE symbol='TESTFIN'
+                 AND tick_count=10 AND news_count=1 AND avg_sentiment IS NOT NULL""")==5)
+    assert count("SELECT coalesce(sum(tick_count),0) AS n FROM market_bars WHERE symbol='TESTFIN'")==10
+    assert count("SELECT count(*) AS n FROM news WHERE article_id='ci-late-article'")==1
     print('INTEGRATION PASSED: Kafka -> Bronze -> Silver -> Gold -> PostgreSQL',flush=True)
 finally:
     if producer: producer.close(timeout=5)
-    if engine.poll() is None:
-        engine.terminate()
-        try: engine.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            os.killpg(engine.pid,signal.SIGKILL); engine.wait()
-            raise RuntimeError('Engine graceful shutdown timed out')
-    stop.set(); audit.join(timeout=5)
+    try:
+        shutdown(engine)
+    finally:
+        stop.set(); audit.join(timeout=5)

@@ -22,7 +22,8 @@ def refresh(force=False):
         nifty=rows(download(NIFTY))
         names={x['SYMBOL'] for x in nifty if x.get('SYMBOL')}
         data=[(x['SYMBOL'],x['NAME OF COMPANY'],x.get('ISIN NUMBER'),x['SYMBOL'] in names,[x['SYMBOL'],x['NAME OF COMPANY']]) for x in equities if x.get('SYMBOL') and x.get('NAME OF COMPANY')]
-        if len(data)<500 or len(names)<45: raise ValueError('registry download incomplete')
+        if len(data)<500 or len(names)!=50 or not names.issubset({item[0] for item in data}):
+            raise ValueError('registry download incomplete')
         with connect() as c:
             c.execute('UPDATE securities SET listed=false,nifty50=false')
             with c.cursor() as cur:

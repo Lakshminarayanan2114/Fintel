@@ -4,12 +4,10 @@ cd "$(dirname "$0")/.."
 cores=$(nproc)
 master='local[4]'; heap='3g'
 if [[ "$cores" -lt 4 ]]; then
-  master="local[$cores]"; heap='2g'
-  echo "Full Nifty 50 profile requires at least 4 logical cores for the recommended benchmark."
-  echo "Set V6_ALLOW_SMALL_MACHINE=true only for a constrained diagnostic run."
-  [[ "${V6_ALLOW_SMALL_MACHINE:-false}" == true ]] || exit 2
+  master="local[$cores]"; heap='1500m'
+  echo "Using a constrained Spark profile on $cores logical CPUs. All Nifty 50 subscriptions remain enabled."
 fi
-export V6_PREVIEW_ONLY=false V6_REPLAY_ONLY=false V6_PRODUCER_PREVIEW=true
+export V6_PREVIEW_ONLY=false V6_REPLAY_ONLY=false V6_PRODUCER_PREVIEW=false
 export SPARK_MASTER="${SPARK_MASTER_OVERRIDE:-$master}"
 export SPARK_DRIVER_MEMORY="${SPARK_DRIVER_MEMORY_OVERRIDE:-$heap}"
 export STOCK_MAX_OFFSETS="${STOCK_MAX_OFFSETS_OVERRIDE:-20000}"
