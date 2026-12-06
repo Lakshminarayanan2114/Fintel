@@ -2,7 +2,7 @@
 import sqlite3,json,time,logging,uuid
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
-from .settings import DATA,BROKER,now
+from .settings import DATA,BROKER,now,IST,parse_time
 from ..audit.log import record
 LOG=logging.getLogger(__name__)
 class Outbox:
@@ -35,7 +35,14 @@ class Outbox:
                     if e.get('delivery_variant'):
                         ident += ':'+e['delivery_variant']
                     if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
-                body=json.dumps(e,default=str)
+                # ISO offsets are machine-readable; preserve raw RSS metadata.
+                # Delivery identity is computed before timestamp serialization.
+                payload=dict(e)
+                for key in ('event_time','fetched_at','published_at','publisher_published_at','publisher_modified_at','verified_at'):
+                    if payload.get(key):
+                        try: payload[key]=parse_time(payload[key]).astimezone(IST).isoformat()
+                        except (ValueError,TypeError): pass
+                body=json.dumps(payload,default=str)
                 c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],body))
                 if urgent and e['kind']=='news' and not e.get('control'):
                     priority_rows[e['article_id'],e['symbol'],e['fetched_at']]=(ident,e['symbol'],body)
