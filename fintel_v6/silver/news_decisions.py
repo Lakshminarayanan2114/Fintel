@@ -197,7 +197,7 @@ class Decisions:
             canonical = rows
         if canonical:
             started=time.perf_counter()
-            predictions=finbert([r['text'] for r in canonical])
+            predictions=finbert([r['text'] for r in canonical], metrics=timings)
             if timings is not None:
                 timings['finbert_ms'] += (time.perf_counter()-started)*1000
             for row, prediction in zip(canonical, predictions):
