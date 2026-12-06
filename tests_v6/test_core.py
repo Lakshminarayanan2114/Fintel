@@ -99,6 +99,61 @@ def test_priority_outbox_keeps_raw_rows_and_interleaves_symbols(monkeypatch, tmp
         assert connection.execute('SELECT count(*) FROM pending').fetchone()[0] == len(events)
 
 
+def test_priority_rss_delivers_completed_query_while_other_query_is_pending(monkeypatch):
+    from threading import Event
+    from fintel_v6.common import news
+
+    first_delivered = Event()
+    delivered = []
+
+    def fetch_query(symbol, phrase):
+        if phrase == '"TESTFIN" shares when:7d':
+            assert first_delivered.wait(timeout=2)
+        return [phrase]
+
+    def receive(entries):
+        delivered.extend(entries)
+        first_delivered.set()
+
+    monkeypatch.setattr(news, 'fetch_query', fetch_query)
+    entries = news.fetch({'symbol': 'TESTFIN', 'name': 'Test Finance Limited'},
+                         urgent=True, on_entries=receive)
+    assert entries == delivered == ['"Test Finance" when:7d', '"TESTFIN" shares when:7d']
+
+
+def test_outbox_wait_timeout_does_not_resend_an_unresolved_record(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from fintel_v6.common import outbox
+
+    class Future:
+        waits = 0
+
+        def get(self, timeout):
+            self.waits += 1
+            if self.waits == 1:
+                raise outbox.KafkaError('acknowledgment still pending')
+
+        def failed(self):
+            return False
+
+    monkeypatch.setattr(outbox, 'DATA', tmp_path)
+    box = outbox.Outbox('stock')
+    box.put('isolated-stock', [{'kind': 'stock', 'symbol': 'TESTFIN', 'publication_id': 'test-event'}])
+    future = Future()
+    sends = []
+
+    def send(*args, **kwargs):
+        sends.append(args)
+        return future
+
+    monkeypatch.setattr(outbox, 'KafkaProducer', lambda **_: SimpleNamespace(send=send, close=lambda **_: None))
+    stop = SimpleNamespace(is_set=lambda: bool(sends) and future.waits >= 2, wait=lambda _: None)
+    box.send_loop(stop)
+    assert len(sends) == 1
+    with box.db() as connection:
+        assert connection.execute('SELECT count(*) FROM pending').fetchone()[0] == 0
+
+
 def test_kafka_backlog_uses_offsets_after_consumption():
     from fintel_v6.audit.progress import kafka_backlog
     source=dict(description='KafkaV2[Subscribe[stocks]]',endOffset={'stocks':{'0':12,'1':8}},

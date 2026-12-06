@@ -1,5 +1,5 @@
 import calendar, re, html, hashlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlencode,urlparse
 from datetime import datetime,timezone,timedelta
 import requests,feedparser
@@ -46,24 +46,31 @@ def fetch_query(symbol, phrase):
             fetched_at=stamp.isoformat(),rss_query=phrase,raw_entry=dict(e),control=False))
     return out
 
-def fetch(row, urgent=False):
+def fetch(row, urgent=False, on_entries=None):
     symbol = row['symbol']
     company = search_phrase(row['name'], symbol)
     if not urgent or company == f'"{symbol}" when:7d':
-        return fetch_query(symbol, company)
+        entries = fetch_query(symbol, company)
+        if on_entries is not None:
+            on_entries(entries)
+        return entries
     with ThreadPoolExecutor(max_workers=2) as pool:
         requests_by_query = [pool.submit(fetch_query, symbol, phrase)
                              for phrase in (company, f'"{symbol}" shares when:7d')]
-        entries = []
+        results = {}
         failures = []
-        for request in requests_by_query:
+        for request in as_completed(requests_by_query):
             try:
-                entries.extend(request.result())
+                entries = request.result()
             except (requests.RequestException, ValueError) as exc:
                 failures.append(exc)
+            else:
+                results[request] = entries
+                if on_entries is not None:
+                    on_entries(entries)
         if len(failures) == len(requests_by_query):
             raise failures[0]
-        return entries
+        return [entry for request in requests_by_query for entry in results.get(request, ())]
 
 def normalized(text):
     return ' '.join(re.findall(r'[^\W_]+', text.casefold()))

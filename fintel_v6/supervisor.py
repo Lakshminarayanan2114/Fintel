@@ -2,6 +2,7 @@
 import os,sys,time,signal,uuid,subprocess,threading,logging
 from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
 from .common.db import execute
+from .common.infra import wait_ready
 from .audit.log import loop,drain
 LOG=logging.getLogger(__name__)
 def supervise():
@@ -9,7 +10,7 @@ def supervise():
     for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
     os.environ.setdefault('FINTEL_RUN_ID',uuid.uuid4().hex)
     run=os.environ['FINTEL_RUN_ID']
-    subprocess.run([sys.executable,'-m','fintel_v6.common.infra'],cwd=ROOT,check=True)
+    if not wait_ready(stop): return
     execute('INSERT INTO pipeline_runs VALUES(%s,%s,%s,NULL,%s)',(run,MODE,now(),'RUNNING'))
     specs={'engine':['-m','fintel_v6.engine'],
            'news':['-m','fintel_v6.common.producer','news'],

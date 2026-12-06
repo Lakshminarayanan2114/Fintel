@@ -27,6 +27,19 @@ def run(kind,stop):
     run_id=uuid.uuid4().hex; next_registry=0
     cache_lock=threading.Lock()
     wanted_preview=set()
+
+    def publish_priority_news(result, aliases):
+        actionable=sorted(
+            (e for e in result if discovery_status(e,aliases)=='TRUSTED_PENDING'),
+            key=lambda e:e['published_at'],reverse=True)
+        out.put(topic,result,urgent=actionable)
+        preview.offer(result)
+
+    def fetch_news(row, urgent):
+        if not urgent:
+            return fetch(row)
+        return fetch(row,urgent=True,on_entries=lambda entries:publish_priority_news(entries,row['aliases']))
+
     # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
     # generation for symbols that are already active.
     def ticker():
@@ -72,7 +85,6 @@ def run(kind,stop):
                 last_sub=mono
             active_symbols={r['symbol'] for r in rows}
             wanted_preview={r['symbol'] for r in rows if r['leased']}
-            aliases={r['symbol']:r['aliases'] for r in rows}
             with cache_lock:
                 for symbol in list(cache):
                     if symbol not in active_symbols: cache.pop(symbol,None); last.pop(symbol,None)
@@ -82,11 +94,9 @@ def run(kind,stop):
                 try:
                     result=future.result()
                     if kind=='news':
-                        actionable=sorted(
-                            (e for e in result if was_urgent and discovery_status(e,aliases.get(symbol,[]))=='TRUSTED_PENDING'),
-                            key=lambda e:e['published_at'],reverse=True)
-                        out.put(topic,result,urgent=actionable)
-                        preview.offer(result)
+                        if not was_urgent:
+                            out.put(topic,result)
+                            preview.offer(result)
                         status(symbol,kind,'FETCHED',str(len(result))+' RSS entries')
                         record('provider_news','provider-news-'+symbol,int(time.time()*1000),started,perf,input_count=len(result),output_count=len(result))
                     elif LIVE:
@@ -117,7 +127,7 @@ def run(kind,stop):
                 if not urgent and sum(not j[4] for j in jobs.values())>=4: continue
                 if urgent and sum(j[4] for j in jobs.values())>=2: continue
                 pool=priority if urgent else normal
-                future=pool.submit(fetch,row,urgent) if kind=='news' else pool.submit(fetch_stock,row)
+                future=pool.submit(fetch_news,row,urgent) if kind=='news' else pool.submit(fetch_stock,row)
                 jobs[sym]=(future,request,now(),time.perf_counter(),urgent)
             if mono-last_clock>=10:
                 t=now().isoformat()

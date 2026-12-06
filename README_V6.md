@@ -54,6 +54,10 @@ Use Ctrl+C to stop. Wait for the supervisor to report shutdown before restarting
 
 Open private forwarded port 8501 in the Ports panel. For hybrid mode (cloud ETL + your laptop PostgreSQL), use section 5.
 
+The supervisor reports PostgreSQL, Kafka and the NSE registry separately while starting. For Kafka, it checks that each configured data partition has a leader and an in-sync replica. After an unclean Codespace stop, inspect the existing broker logs for retained-log recovery. The readiness budget defaults to 600 seconds and can be adjusted with `V6_INFRA_TIMEOUT_SECONDS`. An API version-negotiation warning during broker startup can be followed by successful negotiation after recovery.
+
+After downloading the required model revisions, set `HF_HUB_OFFLINE=1` to load those cached weights without reaching Hugging Face during startup. Keep the health endpoint on loopback and port forwarding private.
+
 ## 5. Codespace to local PostgreSQL (hybrid)
 
 Run on your laptop, NOT inside Codespaces. PostgreSQL should listen on laptop loopback 127.0.0.1:5432. Create a dedicated database and login role in pgAdmin (e.g. fintel_v6); give that role permission to create schemas in the database. Do not expose PostgreSQL publicly or disable authentication.
@@ -100,6 +104,8 @@ FinBERT defaults to ProsusAI/finbert and MiniLM to all-MiniLM-L6-v2. Set FINBERT
 The lightweight tests cover source matching, registry parsing, positive deterministic GBM, snapshot IDs and cosine/fact checks. CI runs these checks on pushes. They do not prove that live upstream calls, Spark streaming, Delta, Postgres, tunnel, or latency work in your environment.
 
 First run simulation. Wait for model warmup and ALL STREAMING QUERIES STARTED. Observe price movement on Dashboard. Search an inactive NSE equity; measure search-to-first-price and search-to-first-classified-news separately from fetch-to-Silver. Repeat with live credentials during a market session. Measure p50/p95/max and input counts, not just one fast sample. Compare semantic ON vs OFF using the same workload and a fresh isolated dataset, preserving evidence of failures. Audit has silver_news (callback) and silver_news_trigger (Spark full trigger). The callback and trigger each have independent two-second counters for nonempty batches. For Gold, verify actual joined rows and a controlled 4-minute late article; allow watermark advance, count unique observations, and query Delta not only PostgreSQL. Verify broker disconnect/recovery, duplicate handling and resume without deleting state. No causal sentiment/price claim is justified by a correlation or synthetic run.
+
+Record sustained latency, lag, coverage and resource use with `.venv-v6/bin/python scripts/benchmark-v6.py --seconds 1800 --interval 30`. Start sampling after checkpoint recovery and measure `silver_stock` and `silver_news_trigger` for the full-trigger target. The news callback separately reports collection, decision resolution and Delta write timing. See [V6 optimization progress](PERFORMANCE_V6.md) for measured comparisons and acceptance results.
 
 The CI fixture uses a PostgreSQL database whose name starts with `fintel_ci`, Kafka topics whose names start with `fintel-ci-`, and a fresh directory with `ci-fixture` in its name. The fixture sends a classified article four minutes behind the latest news event time, restarts from the same checkpoints, resends duplicate events, and checks five matched windows and exact counts in PostgreSQL. Use unique fixture resource names for every invocation. The CI workflow supplies the environment variables and runs the fixture with `.venv-v6/bin/python scripts/smoke-v6.py`.
 

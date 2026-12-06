@@ -1,0 +1,112 @@
+"""Sample a running V6 simulation and summarize its nonempty ETL triggers."""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import psutil
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fintel_v6.common.db import query
+from fintel_v6.common.settings import DATA, IST, MODE, now
+
+FRESHNESS = """
+SELECT count(*) AS registered, count(m.event_time) AS with_price,
+       count(*) FILTER (WHERE m.event_time >= now()-interval '30 seconds') AS fresh,
+       extract(epoch FROM now()-max(m.event_time)) AS newest_age_s,
+       extract(epoch FROM now()-min(m.event_time)) AS oldest_age_s
+FROM securities s LEFT JOIN latest_market m USING(symbol)
+WHERE s.nifty50 AND s.listed
+"""
+BACKLOG = """
+SELECT DISTINCT ON (stage) stage, completed_at, (details->>'kafka_backlog')::bigint AS lag
+FROM batch_audit WHERE run_id=%s AND details->>'kafka_backlog' IS NOT NULL
+ORDER BY stage, audit_id DESC
+"""
+SUMMARY = """
+SELECT stage, status, count(*) AS batches, sum(input_count) AS inputs,
+       sum(output_count) AS outputs,
+       sum(input_count)/%s AS inputs_per_second,
+       percentile_cont(.50) WITHIN GROUP (ORDER BY duration_ms) AS p50_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms,
+       percentile_cont(.99) WITHIN GROUP (ORDER BY duration_ms) AS p99_ms,
+       max(duration_ms) AS max_ms, count(*) FILTER (WHERE duration_ms >= 2000) AS over_2s,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'collect_ms')::double precision) AS collect_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'resolve_ms')::double precision) AS resolve_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'delta_write_ms')::double precision) AS write_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details#>>'{spark_phases_ms,addBatch}')::double precision) AS spark_add_batch_p95_ms
+FROM batch_audit
+WHERE run_id=%s AND started_at >= %s AND completed_at <= %s
+  AND (status <> 'SUCCESS' OR input_count > 0 OR output_count > 0)
+GROUP BY stage,status ORDER BY stage,status
+"""
+
+
+def emit(**data):
+    print(json.dumps(data, default=str), flush=True)
+
+
+def pressure():
+    metrics = {}
+    for resource in ('cpu', 'io', 'memory'):
+        path = Path('/proc/pressure') / resource
+        if path.exists():
+            metrics[resource] = path.read_text().splitlines()
+    return metrics
+
+
+def silver_source_positions():
+    positions = {}
+    for kind in ('stock', 'news'):
+        delta = DATA / 'bronze' / kind / '_delta_log'
+        commits = DATA / 'checkpoints' / f'silver_{kind}' / 'commits'
+        offsets = commits.parent / 'offsets'
+        latest = max((int(p.stem) for p in delta.glob('*.json') if p.stem.isdigit()), default=None)
+        committed = max((int(p.name) for p in commits.glob('*') if p.name.isdigit()), default=None)
+        if committed is not None:
+            # Delta offsets may address a position inside a version or the start of its successor.
+            offset = json.loads((offsets / str(committed)).read_text().splitlines()[2])
+            positions[kind] = dict(bronze_version=latest, silver_version=offset['reservoirVersion'],
+                                   silver_file_index=offset['index'])
+    return positions
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--seconds', type=int, default=1800)
+    parser.add_argument('--interval', type=int, default=30)
+    args = parser.parse_args()
+    if MODE != 'sim' or min(args.seconds, args.interval) <= 0:
+        parser.error('Use simulation mode and positive durations')
+    [run] = query('SELECT run_id,status FROM pipeline_runs ORDER BY started_at DESC LIMIT 1')
+    if run['status'] != 'RUNNING':
+        raise SystemExit(f"The latest simulation is {run['status']}")
+    run_id = run['run_id']
+    started_at = now()
+    start = time.monotonic()
+    next_sample = start
+    psutil.cpu_percent()
+    while True:
+        sampled_at = now()
+        elapsed = time.monotonic() - start
+        [status] = query('SELECT status FROM pipeline_runs WHERE run_id=%s', (run_id,))
+        disk_io = psutil.disk_io_counters()
+        emit(sample_at=sampled_at.astimezone(IST), elapsed_s=round(elapsed, 2), run_id=run_id,
+             status=status['status'], nifty=query(FRESHNESS)[0], backlog=query(BACKLOG, (run_id,)),
+             cpu_pct=psutil.cpu_percent(), memory_bytes=psutil.virtual_memory().used,
+             disk_used_bytes=psutil.disk_usage(DATA).used,
+             disk_io=disk_io._asdict() if disk_io else None, pressure=pressure(),
+             delta_positions=silver_source_positions())
+        if elapsed >= args.seconds or status['status'] != 'RUNNING':
+            break
+        next_sample = min(next_sample + args.interval, start + args.seconds)
+        time.sleep(max(0, next_sample - time.monotonic()))
+    emit(run_id=run_id, start_at=started_at.astimezone(IST), end_at=sampled_at.astimezone(IST),
+         elapsed_s=round(elapsed, 2),
+         stages=query(SUMMARY, (max(elapsed, .001), run_id, started_at, sampled_at)))
+    return int(status['status'] != 'RUNNING')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -48,6 +48,7 @@ class Progress(StreamingQueryListener):
                 input_rate=p.get('inputRowsPerSecond'),process_rate=p.get('processedRowsPerSecond'),
                 kafka_backlog=kafka_backlog(p.get('sources',[])),
                 state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
+                spark_phases_ms=p.get('durationMs',{}),
                 within_spec=dur<2000 if name in ('silver_stock','silver_news_trigger') else None)
         except Exception:
             LOG.exception('Could not record Spark progress')

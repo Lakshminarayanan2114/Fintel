@@ -81,9 +81,11 @@ def overview():
     keepalive()
     with st.container(key='selected-'+symbol):
         st.subheader(symbol+' · Market movement')
-        quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), quote AS (
+        quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), market AS (
+            SELECT m.price,m.event_time FROM latest_market m JOIN selected USING(symbol)
+        ), quote AS (
             SELECT p.price,p.event_time,p.processed FROM (
-                SELECT m.price,m.event_time,true AS processed FROM latest_market m JOIN selected USING(symbol)
+                SELECT m.price,m.event_time,true AS processed FROM market m
                 UNION ALL
                 SELECT p.price,p.event_time,false FROM (
                     SELECT m.price,m.event_time FROM preview_market_samples m JOIN selected USING(symbol)
@@ -92,9 +94,16 @@ def overview():
             ) p ORDER BY (p.processed AND p.event_time>=now()-interval '5 seconds') DESC,
                 p.event_time DESC,p.processed DESC LIMIT 1
         )
-        SELECT q.*,r.close,p.status FROM selected s LEFT JOIN quote q ON true
+        SELECT q.*,r.close,p.status,m.price AS processed_price,m.event_time AS processed_time,
+               n.headline,n.url,n.published_at,n.sentiment,np.status AS news_status
+        FROM selected s LEFT JOIN quote q ON true LEFT JOIN market m ON true
         LEFT JOIN reference_prices r USING(symbol)
-        LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'""",(symbol,))[0]
+        LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
+        LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
+        LEFT JOIN LATERAL (
+            SELECT headline,url,published_at,sentiment FROM news
+            WHERE symbol=s.symbol ORDER BY published_at DESC LIMIT 1
+        ) n ON true""",(symbol,))[0]
         close=quote['close']
         market_price=quote['price']
         state='Pending'
@@ -108,19 +117,16 @@ def overview():
         c[2].metric('Change vs close',f"{100*(market_price/close-1):+.3f}%" if market_price is not None and close else '—')
         c[3].metric('Price status',state)
         if quote['event_time'] is not None: st.caption('Last market observation: '+fmt(quote['event_time']))
+        if quote['processed_time'] is not None and not quote['processed']:
+            st.caption(f"Latest processed price: {price(quote['processed_price'])} · {fmt(quote['processed_time'])}")
         st.subheader(symbol+' · Classified news')
-        selected_news=query("""SELECT headline,url,published_at,sentiment FROM news
-            WHERE symbol=%s ORDER BY published_at DESC LIMIT 1""",(symbol,))
-        if selected_news:
-            latest=selected_news[0]
-            st.link_button(latest['headline'],latest['url'])
-            st.caption(f"{latest['sentiment'].title()} · {fmt(latest['published_at'])}")
+        if quote['headline']:
+            st.link_button(quote['headline'],quote['url'])
+            st.caption(f"{quote['sentiment'].title()} · {fmt(quote['published_at'])}")
+        elif quote['news_status']=='UNAVAILABLE':
+            st.info('The news provider is currently unavailable.')
         else:
-            provider_news=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
-            if provider_news and provider_news[0]['status']=='UNAVAILABLE':
-                st.info('The news provider is currently unavailable.')
-            else:
-                st.info('No classified articles available for this company yet.')
+            st.info('No classified articles available for this company yet.')
 
 @st.fragment(run_every='8s')
 def company_overview():

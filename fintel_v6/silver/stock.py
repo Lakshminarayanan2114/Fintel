@@ -1,3 +1,5 @@
+import os
+
 from pyspark.sql import functions as F
 from ..common.settings import DATA,MODE
 from ..common.spark import delta_sink,ensure
@@ -17,4 +19,5 @@ def start(s):
     bad=d.where('NOT valid')
     gp=DATA/'silver'/'stock'; bp=DATA/'silver'/'stock_rejected'
     ensure(s,gp,good.schema); ensure(s,bp,bad.schema)
-    return [delta_sink(good,'silver_stock',gp),delta_sink(bad,'silver_stock_rejected',bp,'30 seconds')]
+    reject_trigger=os.getenv('STOCK_REJECT_TRIGGER_SECONDS','30')+' seconds'
+    return [delta_sink(good,'silver_stock',gp),delta_sink(bad,'silver_stock_rejected',bp,reject_trigger)]

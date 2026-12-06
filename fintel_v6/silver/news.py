@@ -7,6 +7,7 @@ import time
 from collections import defaultdict
 from datetime import timedelta, timezone
 
+import pandas as pd
 from pyspark.sql import functions as F, types as T
 
 from ..audit.log import record
@@ -117,16 +118,24 @@ def prepare(s, stop=None):
                 events.append((event, metadata))
             if not events:
                 return
+            collected = time.perf_counter()
             groups, result = validated(events)
             for symbol, rows in groups.items():
                 # Release the per-company lock between bounded inference batches.
                 for i in range(0, len(rows), 8):
                     with connect() as c:
                         result.extend(decisions.resolve(c, symbol, rows[i:i+8]))
+            resolved = time.perf_counter()
             finished = now()
             for row in result:
                 row['silver_processed_at'] = finished
-            (s.createDataFrame(result, SCHEMA).coalesce(1).write.format('delta').mode('append')
+            # The Arrow path keeps this small, driver-side ledger out of a
+            # Python worker when Spark materializes the Delta write.
+            columns = SCHEMA.fieldNames()
+            # Preserve None for empty vector fields and exact integer offsets.
+            frame = pd.DataFrame([[row.get(name) for name in columns] for row in result],
+                                 columns=columns, dtype=object)
+            (s.createDataFrame(frame, SCHEMA).coalesce(1).write.format('delta').mode('append')
              .option('txnAppId', qid).option('txnVersion', bid).save(str(path)))
             last_committed = bid
             record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
@@ -134,6 +143,9 @@ def prepare(s, stop=None):
                    exact_duplicates=sum(r['outcome'] == 'EXACT_DUPLICATE' for r in result),
                    semantic_duplicates=sum(r['outcome'] == 'SEMANTIC_DUPLICATE' for r in result),
                    rejected_count=sum(r['outcome'] == 'REJECTED' for r in result),
+                collect_ms=round((collected-perf)*1000,1),
+                resolve_ms=round((resolved-collected)*1000,1),
+                delta_write_ms=round((time.perf_counter()-resolved)*1000,1),
                    semantic_enabled=decisions.index.enabled, spec_limit_ms=SILVER_LIMIT_MS,
                    within_spec=(time.perf_counter()-perf)*1000 < SILVER_LIMIT_MS)
         except Exception as exc:

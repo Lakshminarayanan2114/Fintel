@@ -8,7 +8,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from kafka import KafkaProducer
 from kafka.admin import KafkaAdminClient,NewTopic
 from psycopg.conninfo import conninfo_to_dict
-from fintel_v6.common.settings import BROKER,DATA,DSN,MODE,STOCK_TOPIC,NEWS_TOPIC,now
+from fintel_v6.common.settings import BROKER,DATA,DSN,MODE,STOCK_TOPIC,NEWS_TOPIC,flag,now
 from fintel_v6.common.db import migrate,execute,query
 from fintel_v6.common.outbox import Outbox
 from fintel_v6.common.providers import Simulator,stable
@@ -89,6 +89,9 @@ try:
     wait_for('priority classification served before Kafka ingestion',lambda:count(
         "SELECT count(*) AS n FROM news WHERE article_id='ci-late-article' AND sentiment IN ('positive','neutral','negative')")==1)
     assert count("SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article' AND source IS NULL")==1
+    if flag('SEMANTIC_ENABLED',True):
+        assert count("""SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article'
+                     AND cardinality(embedding)=384 AND model='ProsusAI/finbert'""")==1
     send(NEWS_TOPIC,article)
     wait_for('four-minute-late article claimed by its Bronze delivery',lambda:count(
         "SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article' AND source IS NOT NULL")==1)
@@ -98,6 +101,13 @@ try:
     wait_for('same streaming checkpoints restarted',lambda:logpath.read_text(errors='replace').count(startup_marker)>previous_starts)
     send(STOCK_TOPIC,ticks[-1])
     send(NEWS_TOPIC,article)
+    if flag('SEMANTIC_ENABLED',True):
+        variant=dict(article,article_id='ci-semantic-article',headline=article['headline']+'!')
+        send(NEWS_TOPIC,variant)
+        wait_for('MiniLM maps distinct content to its canonical article',lambda:count("""
+            SELECT count(*) AS n FROM news_decisions
+            WHERE article_id='ci-semantic-article' AND canonical_id='ci-late-article'
+              AND prediction IS NULL AND source IS NOT NULL""")==1)
     clock(base+timedelta(minutes=25))
     wait_for('finalized Gold stock windows',lambda:count("SELECT count(*) AS n FROM gold_stock WHERE symbol='TESTFIN'")>0)
     wait_for('five matched Gold windows with exact counts after restart and replay',
@@ -105,6 +115,10 @@ try:
                  AND tick_count=10 AND news_count=1 AND avg_sentiment IS NOT NULL""")==5)
     assert count("SELECT coalesce(sum(tick_count),0) AS n FROM market_bars WHERE symbol='TESTFIN'")==10
     assert count("SELECT count(*) AS n FROM news WHERE article_id='ci-late-article'")==1
+    assert count("SELECT count(*) AS n FROM news WHERE symbol='TESTFIN'")==1
+    wait_for('exact duplicate counted by Silver',lambda:count("""
+        SELECT coalesce(sum(exact_duplicates),0) AS n FROM batch_audit
+        WHERE stage='silver_news' AND status='SUCCESS'""")==1)
     print('INTEGRATION PASSED: Kafka -> Bronze -> Silver -> Gold -> PostgreSQL',flush=True)
 finally:
     if producer: producer.close(timeout=5)

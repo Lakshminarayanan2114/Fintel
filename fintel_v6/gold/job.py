@@ -1,7 +1,7 @@
 """Two independent watermarked window aggregations, then a true stream-stream join.
 Avoid raw tick x article multiplication, which biases counts and sentiment.
 """
-import json
+import json,os
 from pyspark.sql import functions as F
 from ..common.settings import DATA
 from ..common.spark import ensure,delta_sink
@@ -61,11 +61,12 @@ def check_join_state(stock_schema,news_schema):
     return found
 
 def start(s):
+    trigger=os.getenv('GOLD_TRIGGER_SECONDS','5')+' seconds'
     stock=market_windows(s.readStream.format('delta').load(str(DATA/'silver'/'stock')))
     news=news_windows(s.readStream.format('delta').load(str(DATA/'silver'/'news')))
     sp=DATA/'gold'/'stock'; np=DATA/'gold'/'news'; jp=DATA/'gold'/'joined'
     ensure(s,sp,stock.schema); ensure(s,np,news.schema)
-    result=[delta_sink(stock,'gold_stock',sp,'5 seconds'),delta_sink(news,'gold_news',np,'5 seconds')]
+    result=[delta_sink(stock,'gold_stock',sp,trigger),delta_sink(news,'gold_news',np,trigger)]
     # Spark 3.5 may infer different nullability when reopening an identical
     # Delta join. For existing state, verify the column layout and scope the
     # nullability workaround to this query's separate Spark SQL session.
@@ -75,5 +76,5 @@ def start(s):
     join=joined(join_session.readStream.format('delta').load(str(sp)),
                 join_session.readStream.format('delta').load(str(np)))
     ensure(s,jp,join.schema)
-    result.append(delta_sink(join,'gold_join',jp,'5 seconds'))
+    result.append(delta_sink(join,'gold_join',jp,trigger))
     return result

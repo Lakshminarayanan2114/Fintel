@@ -1,6 +1,7 @@
 """Bounded sending loop. Accepted events survive broker disconnects on disk."""
 import sqlite3,json,time,logging,uuid
 from kafka import KafkaProducer
+from kafka.errors import KafkaError
 from .settings import DATA,BROKER,now
 from ..audit.log import record
 LOG=logging.getLogger(__name__)
@@ -12,6 +13,7 @@ class Outbox:
         c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,topic TEXT,k TEXT,body TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,created REAL)')
         if self.kind == 'news':
+            c.execute('CREATE INDEX IF NOT EXISTS seen_created ON seen(created)')
             c.execute('CREATE TABLE IF NOT EXISTS priority_news(id TEXT PRIMARY KEY, symbol TEXT, body TEXT)')
             c.execute('CREATE INDEX IF NOT EXISTS priority_news_symbol ON priority_news(symbol)')
         return c
@@ -48,27 +50,46 @@ class Outbox:
 
     def send_loop(self,stop):
         producer=None; last=time.monotonic(); sent=0; batch=0; started=now(); perf=time.perf_counter()
+        in_flight={}
         try:
             while not stop.is_set():
                 try:
                     if producer is None:
-                        producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',retries=5,linger_ms=10,max_block_ms=5000,request_timeout_ms=10000)
-                    with self.db() as c: rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
-                    futures=[(i,producer.send(topic,key=k.encode(),value=body.encode())) for i,topic,k,body in rows]
+                        producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',enable_idempotence=True,
+                                               linger_ms=10,max_block_ms=5000,request_timeout_ms=10000)
+                    if not in_flight:
+                        with self.db() as c:
+                            rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
+                        for ident,topic,key,body in rows:
+                            in_flight[ident]=producer.send(topic,key=key.encode(),value=body.encode())
                     done=[]
-                    for i,f in futures:
-                        f.get(timeout=12); done.append((i,))
-                    with self.db() as c: c.executemany('DELETE FROM pending WHERE id=?',done)
-                    sent+=len(done)
+                    try:
+                        for ident,future in in_flight.items():
+                            future.get(timeout=12)
+                            done.append((ident,))
+                    finally:
+                        if done:
+                            with self.db() as c:
+                                c.executemany('DELETE FROM pending WHERE id=?',done)
+                            sent+=len(done)
+                            for ident, in done:
+                                del in_flight[ident]
+                        # Keep a timed-out wait attached to its unresolved send.
+                        # Retry completed failures from the durable outbox.
+                        in_flight={ident:future for ident,future in in_flight.items() if not future.failed()}
                     if time.monotonic()-last>=5:
                         with self.db() as c: pending=c.execute('SELECT count(*) FROM pending').fetchone()[0]
                         record('producer_'+self.kind,'producer-'+self.kind,batch,started,perf,input_count=sent,output_count=sent,pending=pending)
                         last=time.monotonic(); batch+=1; sent=0; started=now(); perf=time.perf_counter()
-                    if not rows: stop.wait(.05)
+                    if not in_flight and not done: stop.wait(.05)
                 except Exception as exc:
                     LOG.warning('%s broker unavailable; outbox retained: %s',self.kind,type(exc).__name__)
-                    if producer:
-                        producer.close(timeout=1); producer=None
+                    # The client reconnects automatically. Closing during an
+                    # outage can raise from its flush and kill the sender.
                     stop.wait(2)
         finally:
-            if producer: producer.close(timeout=3)
+            if producer:
+                try:
+                    producer.close(timeout=3)
+                except KafkaError as exc:
+                    LOG.warning('%s producer shutdown left outbox pending: %s',self.kind,type(exc).__name__)

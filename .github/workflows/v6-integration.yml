@@ -28,7 +28,7 @@ jobs:
       NEWS_MAX_OFFSETS: '16'
       NLP_CPU_THREADS: '1'
       FINBERT_PANDAS_UDF: 'true'
-      SEMANTIC_ENABLED: 'false'
+      SEMANTIC_ENABLED: 'true'
       TOKENIZERS_PARALLELISM: 'false'
       OMP_NUM_THREADS: '1'
       MKL_NUM_THREADS: '1'
