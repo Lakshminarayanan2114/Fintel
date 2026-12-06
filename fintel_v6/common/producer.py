@@ -2,7 +2,7 @@
 import requests
 import argparse,concurrent.futures,logging,os,signal,threading,time,uuid
 from datetime import timedelta
-from .settings import TICK_INTERVAL,LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup
+from .settings import TICK_INTERVAL,LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup,flag
 from .nse import refresh,active
 from .providers import Simulator,reference,live_quote,stable
 from .news import fetch,discovery_status
@@ -35,11 +35,21 @@ def run(kind,stop):
 
     feeds = configured_feeds() if kind == 'news' else []
     feed_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if feeds else None
-    verification = start_verification(out,topic,stop) if kind == 'news' else None
+    verification = start_verification(out,topic,stop) if kind == 'news' and not flag('V6_RSS_DIRECT') else None
     if kind == 'news':
         policy(os.getenv('NEWS_PUBLISHER_POLICY', '{}'))
 
     def publish_news(entries, aliases, urgent):
+        if flag('V6_RSS_DIRECT'):
+            # Preserve all raw observations. Only relevant, dated candidates are
+            # classified; most recent first, with one reserved urgent article.
+            eligible=[dict(e,delivery_variant='rss_reported') for e in entries
+                      if e.get('published_at') and discovery_status(e,aliases)]
+            eligible.sort(key=lambda e:e['published_at'],reverse=True)
+            out.put(topic,entries)
+            out.put(topic,eligible,urgent=eligible[:1] if urgent else ())
+            preview.offer(entries)
+            return
         candidates = [event for event in entries if discovery_status(event,aliases)
                       and approved(event.get('original_url') or event.get('publisher_url') or event['url'])]
         candidates.sort(key=lambda event:event.get('published_at') or '',reverse=True)
