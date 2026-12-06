@@ -50,7 +50,7 @@ class SemanticIndex:
         if len(rows)==256 or ix is None: self.rebuild(sym)
         elif isinstance(ix,np.ndarray): self.indices[sym]=np.concatenate((ix,vector),axis=0)
         else: ix.add(vector)
-    def match(self,symbol,vec,text,published):
+    def match(self,symbol,vec,text,published,category=None):
         rows=self.rows.get(symbol,[]); ix=self.indices.get(symbol)
         if ix is None or not rows: return None,0.
         if isinstance(ix,np.ndarray):
@@ -62,6 +62,7 @@ class SemanticIndex:
         for i in ids:
             if i<0: continue
             r=rows[int(i)]
+            if category is not None and r.get('category') != category: continue
             if abs((published-r['published_at']).total_seconds())>self.hours*3600: continue
             score=float(np.asarray(r['embedding'],dtype='float32')@vec)
             if score>=self.threshold and financial_signature(r['text'])==signature:

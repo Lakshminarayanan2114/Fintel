@@ -26,6 +26,8 @@ class Outbox:
                 ident=e.get('publication_id') or e.get('delivery_id') or uuid.uuid4().hex
                 if e['kind']=='news' and not e.get('control'):
                     ident=e['article_id']+':'+e['symbol']+':'+e['fetched_at']
+                    if e.get('delivery_variant'):
+                        ident += ':'+e['delivery_variant']
                     if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
                 body=json.dumps(e,default=str)
                 c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],body))

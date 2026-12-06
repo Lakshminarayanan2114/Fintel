@@ -58,9 +58,9 @@ class Preview:
                         for e in events:
                             status=discovery_status(e,aliases.get(e['symbol'],[]))
                             if status:
-                                vals.append((e['article_id'],e['symbol'],clean(e['headline']),e.get('publisher'),e['url'],parse_time(e['published_at']),parse_time(e['fetched_at']),status))
+                                vals.append((e['article_id'],e['symbol'],clean(e['headline']),e.get('publisher'),e['url'],parse_time(e['published_at']) if e.get('published_at') else None,parse_time(e['fetched_at']),status))
                         with c.cursor() as cur:
                             cur.executemany("""INSERT INTO preview_news(article_id,symbol,headline,publisher,url,published_at,discovered_at,source_status) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
-                                ON CONFLICT(article_id,symbol) DO UPDATE SET discovered_at=excluded.discovered_at,source_status=excluded.source_status""",vals)
+                                ON CONFLICT(article_id,symbol) DO UPDATE SET discovered_at=least(preview_news.discovered_at,excluded.discovered_at),source_status=excluded.source_status""",vals)
             except Exception as exc:
                 LOG.warning('Optional %s preview unavailable: %s',self.kind,type(exc).__name__)

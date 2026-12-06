@@ -117,7 +117,7 @@ def combined(s):
     name='serving_news_gold_v2'; qid=lineage(name)
     sources=[]
     for kind,path,condition in (
-        ('news',DATA/'silver'/'news',"outcome='CANONICAL'"),
+        ('news',DATA/'silver'/'news',"outcome='CANONICAL' AND reason='PUBLISHER_VERIFIED'"),
         ('gold_stock',DATA/'gold'/'stock',"symbol <> '__CLOCK__'"),
         ('gold_join',DATA/'gold'/'joined',"symbol <> '__CLOCK__'")):
         d=s.readStream.format('delta').option('maxFilesPerTrigger',32).load(str(path)).where(condition)

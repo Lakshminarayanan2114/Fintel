@@ -44,3 +44,21 @@ CREATE TABLE IF NOT EXISTS news_decisions(
 CREATE INDEX IF NOT EXISTS news_decisions_vectors ON news_decisions(symbol,published_at DESC)
     WHERE prediction IS NOT NULL AND embedding IS NOT NULL;
 CREATE TABLE IF NOT EXISTS news_decision_seeds(query_id text PRIMARY KEY);
+
+ALTER TABLE preview_news ALTER COLUMN published_at DROP NOT NULL;
+CREATE TABLE IF NOT EXISTS news_publications(
+    symbol text NOT NULL, article_id text NOT NULL, original_url text NOT NULL,
+    rss_published_at timestamptz, publisher_published_at timestamptz NOT NULL,
+    publisher_modified_at timestamptz, discovered_at timestamptz NOT NULL,
+    verified_at timestamptz NOT NULL, processed_at timestamptz NOT NULL,
+    category text NOT NULL, PRIMARY KEY(symbol,article_id)
+);
+CREATE OR REPLACE VIEW verified_news AS
+    SELECT n.*,p.original_url,p.rss_published_at,p.publisher_published_at,p.publisher_modified_at,
+           p.discovered_at,p.verified_at,p.processed_at,p.category
+    FROM news n JOIN news_publications p USING(symbol,article_id)
+    WHERE n.published_at=p.publisher_published_at;
+CREATE TABLE IF NOT EXISTS news_verification_epoch(
+    singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), started_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO news_verification_epoch(singleton) VALUES (true) ON CONFLICT DO NOTHING;

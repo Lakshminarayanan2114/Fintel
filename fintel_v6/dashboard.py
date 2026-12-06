@@ -9,6 +9,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v6.common.db import query
 from fintel_v6.common.nse import subscribe,renew
+from fintel_v6.common.publisher import recent_limit
 from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
 
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
@@ -73,19 +74,26 @@ def processed_prices():
         WHERE symbol=%s ORDER BY sample_at DESC LIMIT 600) p ORDER BY sample_at""",(symbol,))
 def discovery(all_symbols=False):
     where='' if all_symbols else 'AND p.symbol=%s'
-    return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at,p.source_status,p.discovered_at
-        FROM preview_news p WHERE p.published_at>=now()-interval '7 days'
-        AND NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
+    return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at AS rss_published_at,p.source_status,p.discovered_at
+        FROM preview_news p WHERE p.discovered_at>=now()-interval '7 days'
+        AND NOT EXISTS(SELECT 1 FROM news_publications n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
         """+where+""" ORDER BY p.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
-def classified(all_symbols=False):
-    where='' if all_symbols else 'WHERE n.symbol=%s'
-    return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.sentiment,round(n.score::numeric,3) AS score,n.available_at
-        FROM news n """+where+""" ORDER BY n.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
+def classified(all_symbols=False, historical=False):
+    hours = recent_limit(now())
+    operator = '<' if historical else '>='
+    where = '' if all_symbols else ' AND n.symbol=%s'
+    args = (hours,) if all_symbols else (hours,symbol)
+    return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.category,
+        n.sentiment,round(n.score::numeric,3) AS score,n.rss_published_at,n.publisher_modified_at,
+        n.discovered_at,n.verified_at,n.processed_at,n.available_at
+        FROM verified_news n WHERE n.published_at """+operator+""" now()-(%s*interval '1 hour')"""+where+"""
+        ORDER BY n.published_at DESC LIMIT 100""",args)
 dashboard_tab, analytics_tab, audit_tab=st.tabs(
     ['Dashboard','Analytics','Audit'],key='navigation',on_change='rerun')
 @st.fragment(run_every='1s')
 def overview():
     keepalive()
+    hours = recent_limit(now())
     quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), market AS (
         SELECT m.price,m.event_time FROM latest_market m JOIN selected USING(symbol)
     ), quote AS (
@@ -100,15 +108,15 @@ def overview():
             p.event_time DESC,p.processed DESC LIMIT 1
     )
     SELECT q.*,r.close,p.status,m.price AS processed_price,m.event_time AS processed_time,
-           n.headline,n.url,n.published_at,n.sentiment,np.status AS news_status
+           n.headline,n.url,n.published_at,n.sentiment,n.category,np.status AS news_status
     FROM selected s LEFT JOIN quote q ON true LEFT JOIN market m ON true
     LEFT JOIN reference_prices r USING(symbol)
     LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
     LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
     LEFT JOIN LATERAL (
-        SELECT headline,url,published_at,sentiment FROM news
-        WHERE symbol=s.symbol ORDER BY published_at DESC LIMIT 1
-    ) n ON true""",(symbol,))[0]
+        SELECT headline,url,published_at,sentiment,category FROM verified_news
+        WHERE symbol=s.symbol AND published_at>=now()-(%s*interval '1 hour') ORDER BY published_at DESC LIMIT 1
+    ) n ON true""",(symbol,hours))[0]
     close=quote['close']
     market_price=quote['price']
     state='Pending'
@@ -122,12 +130,15 @@ def overview():
     if quote['processed_time'] is not None and not quote['processed']:
         processed_label = (f'<p class="observation">Latest processed price: {price(quote["processed_price"])}'
                            f' · {fmt(quote["processed_time"])}</p>')
+    news_label = 'Latest verified news'
     if quote['headline']:
+        if now()-quote['published_at'] > pd.Timedelta(hours=24):
+            news_label += ' · 72-hour market closure fallback'
         headline = escape(quote['headline'])
         url = quote['url'] or ''
         title = (f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{headline}</a>'
                  if url.lower().startswith(('https://', 'http://')) else headline)
-        article = f'<p>{title}</p><p class="observation">{escape(quote["sentiment"].title())} · {fmt(quote["published_at"])}</p>'
+        article = f'<p>{title}</p><p class="observation">{escape(quote["category"])} · {escape(quote["sentiment"].title())} · {fmt(quote["published_at"])}</p>'
     elif quote['news_status']=='UNAVAILABLE':
         article = '<p>The news provider is currently unavailable.</p>'
     else:
@@ -149,7 +160,7 @@ def overview():
             </dl>
             <p class="observation">Last market observation: {observation}</p>
             {processed_label}
-            <h2 class="news-title">{name} · Classified news</h2>
+            <h2 class="news-title">{name} · {news_label}</h2>
             {article}
         </section>
     """)
@@ -162,12 +173,21 @@ def company_overview():
         fig=go.Figure(go.Scatter(x=processed.sample_at,y=processed.price,name='Processed price',mode='lines+markers'))
         fig.update_yaxes(tickformat='.4f')
         st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
+    st.subheader('Recent verified news')
     selected_news=classified()
     if selected_news:
         table(selected_news)
+    with st.expander('Historical verified news'):
+        history=classified(historical=True)
+        if history: table(history)
+        else: st.caption('No historical verified news.')
+    with st.expander('Pending publisher verification'):
+        pending=discovery()
+        if pending: table(pending)
+        else: st.caption('No pending publisher verification.')
     summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
         WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
-        recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
+        recent AS (SELECT n.* FROM verified_news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
         SELECT (SELECT count(*) FROM active) AS companies,
         (SELECT count(*) FROM latest_market p JOIN active a USING(symbol) WHERE p.event_time>=now()-interval '30 seconds') AS fresh,
         (SELECT max(p.processed_at) FROM latest_market p JOIN active a USING(symbol)) AS latest_processing,
@@ -182,7 +202,7 @@ def company_overview():
         WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
         counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
         count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
-        FROM news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
+        FROM verified_news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
         SELECT a.symbol,a.name,a.nifty50,m.price AS processed_price,m.event_time AS price_time,
         CASE WHEN m.event_time>=now()-interval '30 seconds' THEN 'Processed' WHEN m.event_time IS NOT NULL THEN 'Stale'
         WHEN ps.status='UNAVAILABLE' THEN 'Unavailable' ELSE 'Pending' END AS price_status,
@@ -190,13 +210,13 @@ def company_overview():
         n.headline,n.sentiment,n.url,n.published_at FROM a
         LEFT JOIN counts c USING(symbol) LEFT JOIN latest_market m USING(symbol)
         LEFT JOIN provider_status ps ON ps.symbol=a.symbol AND ps.kind='stock'
-        LEFT JOIN LATERAL(SELECT headline,sentiment,url,published_at FROM news WHERE symbol=a.symbol ORDER BY published_at DESC LIMIT 1)n ON true
+        LEFT JOIN LATERAL(SELECT headline,sentiment,url,published_at FROM verified_news WHERE symbol=a.symbol AND published_at>=now()-interval '24 hours' ORDER BY published_at DESC LIMIT 1)n ON true
         ORDER BY a.nifty50 DESC,a.symbol"""))
-    st.subheader('Latest classified news · all companies')
+    st.subheader('Recent verified news · all companies')
     rows=classified(True)
     if rows: table(rows)
     else: st.info('No classified news committed yet.')
-    st.subheader('RSS discovery')
+    st.subheader('Pending publisher verification · all companies')
     rows=discovery(True)
     if rows:
         st.caption('Unverified-source links are discovery only, not approved news or sentiment. Social sources remain blocked.')
@@ -211,9 +231,9 @@ def analytics(hours):
     live=frame(processed_prices())
     articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,
         p.price AS preceding_processed_price,p.event_time AS price_time
-        FROM news n LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples
-        WHERE symbol=n.symbol AND sample_at BETWEEN date_trunc('second',n.published_at-interval '3 minutes')
-            AND n.published_at AND event_time BETWEEN n.published_at-interval '3 minutes' AND n.published_at
+        FROM verified_news n LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples
+        WHERE symbol=n.symbol AND sample_at BETWEEN date_trunc('second',n.available_at-interval '3 minutes')
+            AND n.available_at AND event_time BETWEEN n.available_at-interval '3 minutes' AND n.available_at
         ORDER BY sample_at DESC LIMIT 1)p ON true
         WHERE n.symbol=%s AND n.published_at>=now()-(%s*interval '1 hour')
         ORDER BY n.published_at DESC LIMIT 500""",(symbol,hours)))
@@ -228,7 +248,9 @@ def analytics(hours):
         if not stock.empty: fig.add_trace(go.Scatter(x=stock.bar_end,y=stock.close,name='Processed minute close',mode='lines'),secondary_y=False)
         if not articles.empty:
             colors=articles.sentiment.map({'positive':'#16816b','negative':'#b91c1c','neutral':'#64748b'})
-            fig.add_trace(go.Scatter(x=articles.published_at,y=articles.score,text=articles.headline,mode='markers',name='Classified news',marker=dict(color=colors,size=10)),secondary_y=True)
+            fig.add_trace(go.Scatter(x=articles.available_at,y=articles.score,
+                text=[f'{head} · Published {fmt(at)}' for head,at in zip(articles.headline,articles.published_at)],
+                mode='markers',name='Verified news available',marker=dict(color=colors,size=10)),secondary_y=True)
         fig.update_yaxes(title='Price (INR)',visible=not stock.empty,secondary_y=False)
         fig.update_yaxes(title='Sentiment',range=[-1,1],visible=not articles.empty,secondary_y=True)
         st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
@@ -236,7 +258,8 @@ def analytics(hours):
     st.subheader('Finalized Gold correlation · 5 min / 1 min slide / 10 min watermark')
     gold=frame(cached("""SELECT s.window_start,s.window_end,s.open,s.high,s.low,s.close,s.tick_count,s.volume,s.volatility,
         j.news_count,j.avg_sentiment,j.positive_count,j.negative_count,j.neutral_count,100*(s.close/nullif(s.open,0)-1) AS price_change_pct
-        FROM gold_stock s LEFT JOIN gold_join j USING(symbol,window_start)
+        FROM gold_stock s LEFT JOIN gold_join j ON j.symbol=s.symbol AND j.window_start=s.window_start
+            AND j.window_start >= (SELECT started_at FROM news_verification_epoch WHERE singleton)
         WHERE s.symbol=%s AND s.window_end>=now()-(%s*interval '1 hour') ORDER BY s.window_start LIMIT 10000""",(symbol,hours)))
     if not gold.empty:
         fig=make_subplots(specs=[[{'secondary_y':True}]])

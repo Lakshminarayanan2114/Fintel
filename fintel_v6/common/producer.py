@@ -1,9 +1,12 @@
 """Independent stock/news processes. New subscriptions bypass the 600s timer."""
+import requests
 import argparse,concurrent.futures,logging,os,signal,threading,time,uuid
-from .settings import LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup
+from datetime import timedelta
+from .settings import parse_time,LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup
 from .nse import refresh,active
 from .providers import Simulator,reference,live_quote,stable
 from .news import fetch,discovery_status
+from .publisher import verify, approved, policy, recent_limit
 from .outbox import Outbox
 from .preview import Preview
 from .db import execute
@@ -28,17 +31,48 @@ def run(kind,stop):
     cache_lock=threading.Lock()
     wanted_preview=set()
 
-    def publish_priority_news(result, aliases):
-        actionable=sorted(
-            (e for e in result if discovery_status(e,aliases)=='TRUSTED_PENDING'),
-            key=lambda e:e['published_at'],reverse=True)
-        out.put(topic,result,urgent=actionable)
-        preview.offer(result)
+    verification = concurrent.futures.ThreadPoolExecutor(max_workers=6) if kind == 'news' else None
+    reserved = concurrent.futures.ThreadPoolExecutor(max_workers=4) if kind == 'news' else None
+    verification_slots = threading.BoundedSemaphore(96)
+    reserved_slots = threading.BoundedSemaphore(16)
+    if kind == 'news':
+        policy(os.getenv('NEWS_PUBLISHER_POLICY', '{}'))
+
+    def verify_and_publish(event, aliases, urgent):
+        started, perf = now(), time.perf_counter()
+        try:
+            result = verify(event, aliases)
+            as_of = now()
+            recent = as_of-parse_time(result['publisher_published_at']) <= timedelta(hours=recent_limit(as_of))
+            out.put(topic, [result], urgent=[result] if urgent and recent else ())
+        except (ValueError, OSError, requests.RequestException) as exc:
+            record('publisher_verification',event['symbol'],time.time_ns(),started,perf,
+                   status='PENDING_VERIFICATION',input_count=1,output_count=0,error=type(exc).__name__)
+        else:
+            record('publisher_verification',event['symbol'],time.time_ns(),started,perf,input_count=1,output_count=1)
+
+    def publish_news(entries, aliases, urgent):
+        out.put(topic, entries)
+        preview.offer(entries)
+        slots, pool = (reserved_slots, reserved) if urgent else (verification_slots, verification)
+        candidates = (event for event in entries
+                      if discovery_status(event, aliases) and approved(event.get('original_url') or event.get('publisher_url') or event['url']))
+        dedup = set()
+        for event in sorted(candidates, key=lambda item: item.get('published_at') or '', reverse=True):
+            if event['article_id'] in dedup:
+                continue
+            dedup.add(event['article_id'])
+            if stop.is_set() or not slots.acquire(blocking=False):
+                break
+            try:
+                future = pool.submit(verify_and_publish, event, aliases, urgent)
+            except RuntimeError:
+                slots.release()
+                raise
+            future.add_done_callback(lambda _, permit=slots: permit.release())
 
     def fetch_news(row, urgent):
-        if not urgent:
-            return fetch(row)
-        return fetch(row,urgent=True,on_entries=lambda entries:publish_priority_news(entries,row['aliases']))
+        return fetch(row, urgent=urgent, on_entries=lambda entries: publish_news(entries,row['aliases'],urgent))
 
     # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
     # generation for symbols that are already active.
@@ -94,9 +128,6 @@ def run(kind,stop):
                 try:
                     result=future.result()
                     if kind=='news':
-                        if not was_urgent:
-                            out.put(topic,result)
-                            preview.offer(result)
                         status(symbol,kind,'FETCHED',str(len(result))+' RSS entries')
                         record('provider_news','provider-news-'+symbol,int(time.time()*1000),started,perf,input_count=len(result),output_count=len(result))
                     elif LIVE:
@@ -137,6 +168,9 @@ def run(kind,stop):
     finally:
         normal.shutdown(wait=False,cancel_futures=True); priority.shutdown(wait=False,cancel_futures=True)
         stop.set()
+        if verification is not None:
+            verification.shutdown(wait=True,cancel_futures=True)
+            reserved.shutdown(wait=True,cancel_futures=True)
         if ticker_thread: ticker_thread.join(timeout=12)
         sender.join(timeout=15)
 def main():

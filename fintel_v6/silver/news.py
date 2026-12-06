@@ -29,7 +29,7 @@ SCHEMA=T.StructType(
 
 
 def validated(events):
-    symbols = list({event.get('symbol') for event, _ in events if event.get('symbol')})
+    symbols = list({event.get('symbol') for event, _ in events if event.get('symbol') and event.get('delivery_variant') == 'publisher_verified'})
     aliases = {row['symbol']: row['aliases'] for row in query(
         'SELECT symbol,aliases FROM securities WHERE listed AND symbol=ANY(%s)', (symbols,))} if symbols else {}
     groups = defaultdict(list)
@@ -37,7 +37,7 @@ def validated(events):
     for event, metadata in events:
         try:
             row = dict(metadata, **validate(event, aliases.get(event.get('symbol'), [])))
-            if row.get('control'):
+            if row.get('control') or row.get('outcome') == 'PENDING_VERIFICATION':
                 rejected.append(row)
             else:
                 groups[row['symbol']].append(row)

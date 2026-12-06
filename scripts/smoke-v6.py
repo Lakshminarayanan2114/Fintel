@@ -66,7 +66,9 @@ try:
     startup_marker='STREAMING QUERIES STARTED'
     wait_for('all streaming queries started',lambda:startup_marker in logpath.read_text(errors='replace'))
     producer=KafkaProducer(bootstrap_servers=BROKER,acks='all',value_serializer=lambda x:json.dumps(x).encode())
-    base=now().replace(second=0,microsecond=0)-timedelta(minutes=30)
+    while now().second >= 8:
+        time.sleep(1)
+    base=now().replace(second=0,microsecond=0)-timedelta(minutes=5)
     sim=Simulator({'open':100,'close':101},42)
     def send(topic,e):
         producer.send(topic,key=e['symbol'].encode(),value=e).get(timeout=15)
@@ -84,6 +86,9 @@ try:
     wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark'<>'1970-01-01T00:00:00.000Z'")>0)
     t=base+timedelta(minutes=1)
     article=dict(kind='news',symbol='TESTFIN',article_id='ci-late-article',headline='Test Finance reports strong quarterly profits',raw_text='Test Finance profits rose strongly',publisher='Reuters',publisher_url='https://www.reuters.com',url='https://www.reuters.com/',published_at=t.isoformat(),fetched_at=(t+timedelta(minutes=4)).isoformat(),control=False)
+    send(NEWS_TOPIC,article)
+    article.update(original_url='https://www.reuters.com/fixture',publisher_published_at=t.isoformat(),
+                   verified_at=now().isoformat(),news_category='Financial results',delivery_variant='publisher_verified')
     outbox=Outbox('news')
     outbox.put(NEWS_TOPIC,[article],urgent=[article])
     wait_for('priority classification served before Kafka ingestion',lambda:count(
@@ -102,7 +107,8 @@ try:
     send(STOCK_TOPIC,ticks[-1])
     send(NEWS_TOPIC,article)
     if flag('SEMANTIC_ENABLED',True):
-        variant=dict(article,article_id='ci-semantic-article',headline=article['headline']+'!')
+        variant=dict(article,article_id='ci-semantic-article',headline=article['headline']+'!',
+                     publisher='Business Standard',original_url='https://www.business-standard.com/fixture')
         send(NEWS_TOPIC,variant)
         wait_for('MiniLM maps distinct content to its canonical article',lambda:count("""
             SELECT count(*) AS n FROM news_decisions
@@ -110,9 +116,10 @@ try:
               AND prediction IS NULL AND source IS NOT NULL""")==1)
     clock(base+timedelta(minutes=25))
     wait_for('finalized Gold stock windows',lambda:count("SELECT count(*) AS n FROM gold_stock WHERE symbol='TESTFIN'")>0)
-    wait_for('five matched Gold windows with exact counts after restart and replay',
+    wait_for('one eligible Gold window with exact counts after restart and replay',
              lambda:count("""SELECT count(*) AS n FROM gold_join WHERE symbol='TESTFIN'
-                 AND tick_count=10 AND news_count=1 AND avg_sentiment IS NOT NULL""")==5)
+                 AND tick_count=10 AND news_count=1 AND avg_sentiment IS NOT NULL""")==1)
+    assert count("SELECT count(*) AS n FROM gold_join WHERE symbol='TESTFIN'")==1
     assert count("SELECT coalesce(sum(tick_count),0) AS n FROM market_bars WHERE symbol='TESTFIN'")==10
     assert count("SELECT count(*) AS n FROM news WHERE article_id='ci-late-article'")==1
     assert count("SELECT count(*) AS n FROM news WHERE symbol='TESTFIN'")==1

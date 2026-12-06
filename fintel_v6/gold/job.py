@@ -16,9 +16,11 @@ def market_windows(stream):
             'open','high','low','close','tick_count','volume','volatility'))
 def news_windows(stream):
     # Historical discovery/backfill is preserved in Silver/serving, not injected into live windows.
-    d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND NOT historical)")
+    d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND reason='PUBLISHER_VERIFIED' AND NOT historical)")
     return (d.withWatermark('published_at','10 minutes')
-        .groupBy('symbol',F.window('published_at','5 minutes','1 minute').alias('w'))
+        .withColumn('w',F.window('published_at','5 minutes','1 minute'))
+        .where("outcome='CLOCK' OR greatest(fetched_at,silver_processed_at) <= w.end")
+        .groupBy('symbol','w')
         .agg(F.count('score').alias('news_count'),F.avg('score').alias('avg_sentiment'),
              *[F.sum(F.when(F.col('sentiment')==label,1).otherwise(0)).cast('long').alias(label+'_count') for label in ('positive','negative','neutral')])
         .select('symbol',F.col('w.start').alias('window_start'),F.col('w.end').alias('window_end'),

@@ -139,3 +139,13 @@ In the closed 25-minute event interval from 15:19:00 to 15:44:00 IST, the Bronze
 | Dashboard and operational state | Verified loopback health, one running supervisor, company-name selection, all three tabs and the 390 px layout. The simulation remains running. |
 
 Open-market live provider operation was outside this simulation measurement. Older abruptly interrupted runs can retain their last recorded `RUNNING` row. The latest run, active supervisor and loopback health were checked independently. The raw measurements and test evidence are in `~/fintel-logs/v6-production-readiness-20261206/`.
+
+## Publisher freshness follow-up
+
+The MarketsMojo regression preserves the supplied 4 December RSS value and uses 14 November as the fixture's original publication date. The live Kalkine 522-store article checked by URL returned 3 December 2026 at 17:45 IST as its original publication and 19:27:46 IST as its modification time. The approved direct article produced a canonical positive ProsusAI FinBERT result and a 384-dimensional MiniLM embedding in the isolated database. [Kalkine publisher page](https://kalkinemedia.com/in/news/announcements/avenue-supermarts-nsedmart-expands-reach-with-new-store-launch-in-barabanki-uttar-pradesh)
+
+The isolated Kafka integration preserved a raw pending delivery before verified delivery, classified a canonical article, matched a semantic variant from a different publisher, and exercised exact replay on the same checkpoints. The four-minute-late article contributed to the single window ending after its verification and processing. The four earlier windows stayed clear. All 25 unit tests passed.
+
+The private simulation reopened all ten queries on the original checkpoints and served HTTP health from loopback. Chromium opened the DMART latest, recent, historical and pending sections. SQL recorded eight DMART discoveries and zero verified DMART items in that run. Two sampled Kalkine RSS links exposed no public publisher destination. The direct URL result above is a separate isolated test.
+
+The short runtime sample from 16:03:36 to 16:05:36 IST included the news worker reload. Stock and news full-trigger P95 were 32.26 s over four nonempty stock triggers and 27.16 s over five nonempty news triggers. The sample recorded 305 pending publication verification attempts and zero verified results. Publisher-attempt P95 was 1.52 s. It measures startup and pending work, so it gives no evidence of a ten-second classified-news result or a two-second Silver result. The prior 30-minute results remain the sustained baseline. Updated raw evidence is in `~/fintel-logs/v6-news-freshness-20261206/`.

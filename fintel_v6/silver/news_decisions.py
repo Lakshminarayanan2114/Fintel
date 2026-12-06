@@ -6,8 +6,9 @@ from datetime import timedelta
 from psycopg.types.json import Jsonb
 
 from ..common.db import connect
-from ..common.news import clean, discovery_status
-from ..common.settings import parse_time
+from ..common.news import clean, relevant
+from ..common.publisher import approved
+from ..common.settings import now, parse_time
 from .index import SemanticIndex
 from .models import finbert
 
@@ -17,21 +18,41 @@ PREDICTION = ('sentiment', 'positive', 'negative', 'neutral', 'score')
 def validate(event, aliases):
     row = {key: event.get(key) for key in ('article_id', 'symbol', 'publisher', 'url')}
     row['headline'] = clean(event.get('headline'))
-    for key in ('published_at', 'fetched_at'):
-        row[key] = parse_time(event[key])
-    if row['published_at'] > row['fetched_at'] + timedelta(minutes=1):
-        raise ValueError('future publication')
+    discovered = parse_time(event['fetched_at'])
     if event.get('control'):
-        return dict(row, control=True, outcome='CLOCK')
+        return dict(row, published_at=parse_time(event['published_at']), fetched_at=discovered,
+                    control=True, outcome='CLOCK')
     if not all(row.get(key) for key in ('article_id', 'symbol', 'headline', 'url')):
         raise ValueError('missing article fields')
-    policy = discovery_status(event, aliases)
-    if policy != 'TRUSTED_PENDING':
-        raise ValueError('unverified publisher' if policy else 'invalid, blocked or irrelevant article')
-    row['text'] = (row['headline'] + ' ' + clean(event.get('raw_text'))).strip()
-    row['historical'] = row['fetched_at'] - row['published_at'] > timedelta(minutes=10)
-    row['content_hash'] = hashlib.sha256(row['text'].casefold().encode()).hexdigest()
+    if event.get('delivery_variant') != 'publisher_verified':
+        return dict(row, fetched_at=discovered, outcome='PENDING_VERIFICATION')
+    original = event['original_url']
+    if not approved(original) or not relevant(row['headline'], aliases):
+        raise ValueError('publisher approval required')
+    published = parse_time(event['publisher_published_at'])
+    verified = parse_time(event['verified_at'])
+    if not (published <= verified and discovered <= verified <= now()):
+        raise ValueError('invalid publication evidence chronology')
+    row.update(url=original, published_at=published, fetched_at=verified, reason='PUBLISHER_VERIFIED',
+               historical=verified-published > timedelta(minutes=10),
+               text=row['headline'], category=event['news_category'], discovered_at=discovered,
+               rss_published_at=parse_time(event['published_at']) if event.get('published_at') else None,
+               publisher_modified_at=parse_time(event['publisher_modified_at']) if event.get('publisher_modified_at') else None)
+    row['content_hash'] = 'verified:' + hashlib.sha256(row['text'].casefold().encode()).hexdigest()
     return row
+
+
+def persist_publication(c, row):
+    c.execute("""INSERT INTO news_publications
+        (symbol,article_id,original_url,rss_published_at,publisher_published_at,publisher_modified_at,
+         discovered_at,verified_at,processed_at,category)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT (symbol,article_id) DO UPDATE SET
+        publisher_modified_at=greatest(news_publications.publisher_modified_at,excluded.publisher_modified_at)
+        WHERE news_publications.publisher_published_at=excluded.publisher_published_at""",
+        (row['symbol'],row['article_id'],row['url'],row['rss_published_at'],row['published_at'],
+         row['publisher_modified_at'],row['discovered_at'],row['fetched_at'],now(),row['category']))
+
 
 
 class Decisions:
@@ -91,6 +112,12 @@ class Decisions:
                 row.update(outcome='SEMANTIC_DUPLICATE')
             else:
                 row.update(outcome='EXACT_DUPLICATE', similarity=1.)
+            if row["outcome"] == "CANONICAL":
+                persist_publication(c, row)
+            else:
+                c.execute("""UPDATE news_publications SET publisher_modified_at=greatest(publisher_modified_at,%s)
+                    WHERE symbol=%s AND article_id=%s AND publisher_published_at=%s""",
+                    (row["publisher_modified_at"],symbol,row["article_id"],row["published_at"]))
             result.append(row)
         return result
 
@@ -101,8 +128,10 @@ class Decisions:
         if vectors is not None:
             start = min(r['published_at'] for r in rows)
             end = max(r['published_at'] for r in rows)
-            history = c.execute("""SELECT article_id,symbol,published_at,text,embedding FROM news_decisions
-                WHERE symbol=%s AND prediction IS NOT NULL AND embedding IS NOT NULL
+            history = c.execute("""SELECT d.article_id,d.symbol,d.published_at,d.text,d.embedding,p.category FROM news_decisions d
+                JOIN news_publications p USING (symbol,article_id)
+                WHERE d.symbol=%s AND prediction IS NOT NULL AND embedding IS NOT NULL
+                AND content_hash LIKE 'verified:%%'
                 AND published_at BETWEEN %s AND %s ORDER BY published_at DESC LIMIT %s""",
                 (symbol, start - timedelta(hours=self.index.hours),
                  end + timedelta(hours=self.index.hours), self.index.limit))
@@ -112,7 +141,7 @@ class Decisions:
             index.rows[symbol] = list(history)
             index.rebuild(symbol)
             for row, vector in zip(rows, vectors):
-                match, _ = index.match(symbol, vector, row['text'], row['published_at'])
+                match, _ = index.match(symbol, vector, row['text'], row['published_at'], category=row['category'])
                 if match:
                     duplicates.append((row, match['article_id']))
                 else:

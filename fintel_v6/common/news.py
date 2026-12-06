@@ -1,7 +1,7 @@
 import calendar, re, html, hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlencode,urlparse
-from datetime import datetime,timezone,timedelta
+from datetime import datetime,timezone
 import requests,feedparser
 from .settings import now
 from .providers import stable
@@ -40,10 +40,13 @@ def fetch_query(symbol, phrase):
         pub=e.get('published_parsed')
         link=e.get('link','')
         published=datetime.fromtimestamp(calendar.timegm(pub),timezone.utc).isoformat() if pub else None
+        original = next((entry.get('href') for entry in e.get('links', [])
+                         if entry.get('rel') in ('alternate', 'canonical') and entry.get('href')
+                         and host(entry['href']) != 'news.google.com'),None)
         out.append(dict(kind='news',article_id=stable(e.get('id') or link or e.get('title','')),
             symbol=symbol,headline=e.get('title',''),raw_text=e.get('summary',''),url=link,
             publisher=src.get('title',''),publisher_url=src.get('href',''),published_at=published,
-            fetched_at=stamp.isoformat(),rss_query=phrase,raw_entry=dict(e),control=False))
+            fetched_at=stamp.isoformat(),rss_query=phrase,raw_entry=dict(e),original_url=original,control=False))
     return out
 
 def fetch(row, urgent=False, on_entries=None):
@@ -91,7 +94,7 @@ def discovery_status(event,aliases):
         from .settings import parse_time
         url=urlparse(str(event.get('url') or ''))
         if url.scheme not in ('https','http') or not url.hostname or not clean(event.get('headline')): return None
-        if parse_time(event['published_at'])>parse_time(event['fetched_at'])+timedelta(minutes=1): return None
+        parse_time(event['fetched_at'])
         policy=source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')
         if policy=='blocked': return None
         if re.search(r'\bshare price\s*[-–—]\s*(?:upstox|groww|moneycontrol)\s*$',clean(event.get('headline')),re.I): return None
