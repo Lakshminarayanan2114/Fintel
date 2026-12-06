@@ -252,6 +252,7 @@ def analytics(hours):
             x.append(at.tz_localize(None));y.append(row.price);prior=at
         fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Processed price',line=dict(color='#235C96',width=2,shape='linear'),connectgaps=False))
     # Publication and processing are separate real timestamps.
+    event_mode='Published'
     event_field='published_at'
     for r in articles:
         r['marker_price']=None
@@ -288,10 +289,13 @@ def analytics(hours):
         with st.container(border=True):
             st.markdown('**'+symbol+' · Stock price and news events**')
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
-            if not series.empty: st.plotly_chart(chart_style(fig,340,symbol+str(hours)),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False})
+            if not series.empty: st.plotly_chart(chart_style(fig,340,symbol+str(hours)+event_mode),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False})
             else: st.caption('Waiting for processed stock observations.')
             st.caption('Gold: 5m / 1m slide / 10m watermark · Recent processed prices are provisional')
-            if not series.empty: st.caption('Latest observation: '+fmt(series.event_time.max()))
+            if not series.empty:
+                age=(pd.Timestamp(now())-series.event_time.max()).total_seconds()
+                st.caption('Latest observation: '+fmt(series.event_time.max()))
+                if age>10: st.warning(f'Price feed stale · {age:.0f}s since last observation')
             st.caption(str(sum(r['marker_price'] is not None for r in articles))+' publication-time news matches')
     with right:
         html(news_panel(news,'Latest news timeline'))
@@ -306,7 +310,7 @@ def analytics(hours):
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
     html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','15m ret %','Published (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
-          num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles if r['published_at']>=now()-pd.Timedelta(hours=hours) ],300)+
+          num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles if r['published_at']>=now()-pd.Timedelta(hours=hours)],300)+
         
         
         '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
