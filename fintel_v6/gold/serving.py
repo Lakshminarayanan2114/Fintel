@@ -2,6 +2,7 @@
 import json
 import logging,time,os,threading
 from datetime import timedelta,timezone
+from types import SimpleNamespace
 from py4j.protocol import Py4JError
 from psycopg import InterfaceError, OperationalError
 from pyspark.sql import functions as F
@@ -45,7 +46,7 @@ def start_stock(s):
                 with connect() as c:
                     selected=leased_symbols(c)
             planned=time.perf_counter()
-            rows=stock_rows(batch,selected)
+            rows=stock_rows_arrow(batch) if direct_quotes and flag('V6_ARROW_STOCK_BARS') else stock_rows(batch,selected)
             collected=time.perf_counter()
             output=commit_batch(qid,bid,lambda c:stock(c,rows))
             if output is not None:
@@ -55,12 +56,64 @@ def start_stock(s):
         except Exception as exc:
             record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
             raise
-    stream=(s.readStream.format('delta').load(str(source)).writeStream.queryName(name)
+    reader=s.readStream.format('delta')
+    if direct_quotes and flag('V6_ARROW_STOCK_BARS'):
+        reader=reader.option('maxFilesPerTrigger',32).option('maxBytesPerTrigger','64m')
+    stream=(reader.load(str(source)).writeStream.queryName(name)
         .foreachBatch(process).outputMode('append').option('checkpointLocation',str(DATA/'checkpoints'/name))
         .trigger(processingTime=os.getenv('SERVING_TRIGGER','2')+' seconds').start())
     if direct_quotes:
         threading.Thread(target=follow_stock_quotes,args=(source,stream),name='silver-stock-quotes',daemon=True).start()
     return stream
+def aggregate_stock_bars(rows):
+    """One pass over committed Silver rows; retain additive per-minute counts."""
+    bars = {}
+    for row in rows:
+        if row['control'] is not False:
+            continue
+        at = row['event_time']
+        if at is None:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        at = at.astimezone(timezone.utc)
+        minute = at.replace(second=0, microsecond=0)
+        key = (row['symbol'], minute)
+        price = row['price']
+        ident = (at, row['event_id'])
+        last = SimpleNamespace(**{k: row[k] for k in
+                               ('event_id','fetched_at','price','source','volume','mode')},
+                               event_time=at)
+        trade_volume = row['volume'] if row['volume_kind'] == 'trade' else None
+        if key not in bars:
+            bars[key] = SimpleNamespace(
+                symbol=row['symbol'], bar=SimpleNamespace(start=minute,end=minute+timedelta(minutes=1)),
+                open=price, close=price, low=price, high=price, tick_count=1,
+                first_event_time=at,last_event_time=at,volume=trade_volume,
+                last=last, first_key=ident, last_key=ident)
+            continue
+        bar = bars[key]
+        bar.tick_count += 1
+        bar.low = min(bar.low, price)
+        bar.high = max(bar.high, price)
+        if ident < bar.first_key:
+            bar.first_key, bar.first_event_time, bar.open = ident, at, price
+        if ident > bar.last_key:
+            bar.last_key, bar.last_event_time, bar.close, bar.last = ident, at, price, last
+        if trade_volume is not None:
+            bar.volume = (bar.volume or 0) + trade_volume
+    return [bars[key] for key in sorted(bars)]
+
+
+def stock_rows_arrow(batch):
+    # One narrow Spark read, no second distributed aggregation/shuffle.
+    # The same PostgreSQL serving_commits transaction guards additive bars.
+    columns = ('symbol','event_id','event_time','fetched_at','price','source',
+               'volume','volume_kind','mode','control')
+    batches = batch.where('NOT control').select(*columns)._collect_as_arrow()
+    return aggregate_stock_bars(row for chunk in batches for row in chunk.to_pylist())
+
+
 def stock_rows(batch, selected=()):
     df=batch.where('NOT control').withColumn('bar',F.window('event_time','1 minute'))
     metrics=[
