@@ -1,5 +1,5 @@
 import logging,signal,threading,subprocess
-from .common.settings import log_setup
+from .common.settings import log_setup, flag, DATA
 from .common.spark import session,scheduler_pool
 from .bronze import job as bronze
 from .silver import stock,news
@@ -18,7 +18,30 @@ def main():
     proc=getattr(s.sparkContext._gateway,'proc',None)
     listener=Progress(); s.streams.addListener(listener)
     queries=[]
+    workers=[]
+    errors=[]
+    hybrid=flag('V6_HYBRID')
+    def worker(fn,*args):
+        def run():
+            try: fn(*args,stop)
+            except Exception as exc:
+                LOG.exception('Hybrid worker failed')
+                errors.append(exc)
+                stop.set()
+        thread=threading.Thread(target=run,daemon=True)
+        workers.append(thread)
+        thread.start()
     try:
+        if hybrid:
+            from .bronze import incremental as raw
+            from .gold import incremental as projection
+            for kind in ('stock','news'):
+                raw.initialize(kind)
+            for kind in ('stock','news'):
+                worker(raw.run,kind)
+        elif any((DATA/'checkpoints'/name/'state.json').exists() for name in
+                 ('bronze_stock_python','bronze_news_python','serving_stock_python')):
+            raise RuntimeError('Hybrid checkpoint exists: use V6_HYBRID=true; old Spark cursors are stale')
         LOG.info('PREPARE Silver news before starting streaming jobs')
         start_news=news.prepare(s, stop)
         if stop.is_set(): return
@@ -31,19 +54,30 @@ def main():
             ('stock_path',lambda: [serving.start_stock(s)]),
             ('background',lambda: [serving.combined(s)]),
         )
+        if hybrid:
+            starters=starters[2:5]
         for pool,start in starters:
             if stop.is_set(): return
             with scheduler_pool(s,pool):
                 queries.extend(start())
+        if hybrid:
+            for kind,path in (('stock',DATA/'silver'/'stock'),('news',DATA/'silver'/'news'),
+                              ('gold_stock',DATA/'gold'/'stock'),('gold_join',DATA/'gold'/'joined')):
+                worker(projection.run_source,kind,path)
         LOG.info('=========== ALL %d STREAMING QUERIES STARTED ===========',len(queries))
         while not stop.wait(1):
             for q in queries:
                 if not q.isActive:
                     raise RuntimeError('Streaming query stopped: '+q.name+' '+str(q.exception()))
+        if errors:
+            raise RuntimeError('Hybrid worker failed') from errors[0]
     except Exception:
         LOG.error('Engine failure; JVM process return code: %s',proc.poll() if proc is not None else 'unknown')
         raise
     finally:
+        stop.set()
+        for thread in workers:
+            thread.join(timeout=15)
         if proc is not None and proc.poll() is not None:
             LOG.error('JVM already exited with code %s; skipping gateway cleanup',proc.returncode)
         else:
