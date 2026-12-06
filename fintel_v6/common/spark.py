@@ -23,7 +23,7 @@ def session():
         .config('spark.ui.retainedStages','100')
         .config('spark.sql.ui.retainedExecutions','50')
         .config('spark.scheduler.mode','FAIR'))
-    if flag('V6_DELTA_RS_NEWS') or flag('V6_DELTA_RS_STOCK'):
+    if flag('V6_DELTA_RS_NEWS') or flag('V6_DELTA_RS_STOCK') or flag('V6_DELTA_RS_BRONZE'):
         # The local delta-rs writer atomically replaces Delta metadata without
         # updating the sidecar CRC files created by Hadoop LocalFileSystem.
         builder.config('spark.hadoop.fs.file.impl','org.apache.hadoop.fs.RawLocalFileSystem')
