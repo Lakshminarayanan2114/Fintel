@@ -1,6 +1,6 @@
 # FinTel V6 — dynamic NSE market and news streaming
 
-**Acceptance status** · Search uses a durable priority path for ordinary classified news and a labeled producer price preview while Spark catches up. The full two-second Silver target remains open. See the Codespace results below.
+**Acceptance status** · The optimized four-core simulation held all 50 Nifty names and cleared both Kafka backlogs in a 30-minute sample. Full-trigger Silver P95 was 15.24 s for stock and 15.35 s for news. In Chromium, 9 of 10 price previews and 6 of 7 available classified headlines met ten seconds. The processed price and full-trigger Silver targets remain open. See [the measured acceptance report](PERFORMANCE_V6.md).
 
 ## 1. Layout and processing
 
@@ -111,7 +111,7 @@ Record sustained latency, lag, coverage and resource use with `.venv-v6/bin/pyth
 
 The CI fixture uses a PostgreSQL database whose name starts with `fintel_ci`, Kafka topics whose names start with `fintel-ci-`, and a fresh directory with `ci-fixture` in its name. The fixture sends a classified article four minutes behind the latest news event time, restarts from the same checkpoints, resends duplicate events, and checks five matched windows and exact counts in PostgreSQL. Use unique fixture resource names for every invocation. The CI workflow supplies the environment variables and runs the fixture with `.venv-v6/bin/python scripts/smoke-v6.py`.
 
-### Four-core Codespace measurements · 6 December 2026
+### Prior four-core Codespace measurements · 6 December 2026
 
 The final simulation used 4 logical CPUs, a 3 GiB Spark heap, and a Codespace with approximately 15 GiB of usable RAM. The controlled restart reused the Kafka topics, PostgreSQL schema, Delta tables, and checkpoints. All 50 Nifty companies remained pinned with stored prices, and PostgreSQL recorded a successful RSS fetch for each.
 

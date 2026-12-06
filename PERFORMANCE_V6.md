@@ -64,7 +64,7 @@ The optimized experiment keeps the four execution slots and original state parti
 
 ## First six warmed minutes of the optimized profile
 
-The same-duration comparison ran 15:17:52–15:23:52 IST with browser traffic and retained checkpoints. RSS arrivals differed between the two intervals. The runtime settings and code changes were deployed together, so this full-pipeline comparison measures the combined effect.
+The same-duration comparison ran 15:17:53–15:23:53 IST with browser traffic and retained checkpoints. RSS arrivals differed between the two intervals. The runtime settings and code changes were deployed together, so this full-pipeline comparison measures the combined effect.
 
 | Stage | Nonempty batches | Inputs/s | P50 | P95 | P99 | Max |
 |---|---:|---:|---:|---:|---:|---:|
@@ -100,3 +100,42 @@ An early optimized sweep caught a previous symbol's processed quote momentarily 
 Nine of ten previews and six of seven available classified headlines arrived within 10 seconds. None of the ten processed price results met 10 seconds, and one was outside the observation window. Among observed results, preview P50/P95/P99/max were 7.08/9.34/9.99/10.15 seconds, processed price values were 30.77/35.32/36.93/37.34 seconds, and classified headline values were 7.25/9.61/10.04/10.15 seconds. Missing observations are excluded from percentiles and included in requirement counts.
 
 Chromium also selected TCS by company name, visited Dashboard, Analytics and Audit, and measured document width equal to the 390 px viewport. Both the simulation pages and the isolated Gold chart ran without a Streamlit exception.
+
+## Sustained four-core result
+
+Run `8a83f815ece94d29ab1a982a1e9e67ba` ran from 15:17:53 to 15:47:53 IST after warmup. It used the current four-core complete launcher settings and the retained simulation checkpoints. The 61 samples spanned 1,800 seconds.
+
+| Stage | Nonempty batches | Inputs/s | P50 | P95 | P99 | Max | At least 2 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Silver stock full trigger | 195 | 536.71 | 8.29 s | 15.24 s | 20.37 s | 22.56 s | 195 |
+| Silver news full trigger | 191 | 39.35 | 8.01 s | 15.35 s | 19.44 s | 22.42 s | 191 |
+| Silver news callback | 192 | 39.54 | 5.90 s | 12.88 s | 16.11 s | 18.33 s | 190 |
+| Bronze stock | 328 | 535.31 | 4.98 s | 9.87 s | 14.56 s | 16.64 s | 325 |
+| Bronze news | 228 | 16.00 | 5.42 s | 10.78 s | 15.41 s | 21.52 s | 228 |
+| Priority news callback | 90 | 0.05 | 0.92 s | 1.67 s | 1.91 s | 1.95 s | 0 |
+
+Kafka acknowledged 964,490 stock-topic records (535.83/s) and 10,981 news-topic records (6.10/s) in the time bounds. The stock Kafka lag was zero in all samples. The news lag went from 18,073 to zero in 10 minutes 30 seconds. Subsequent RSS bursts peaked at 1,516 sampled pending records and cleared before the end. News Silver caught up to the Bronze Delta source position at 22 minutes 30 seconds and ended aligned. The nonempty Silver trigger and callback boundaries differ by up to a batch because their start and completion times are recorded separately. Two RSS provider failures were recorded. There were no Silver failures in the measured interval.
+
+All 61 samples contained stored prices for 50 listed Nifty constituents. All 50 were within 30 seconds of their event time in 50 samples. The newest processed price age ranged from 12.14 s to 48.07 s, with median 24.93 s and P95 38.80 s. The normal simulation finalized stock windows and had no qualifying joined news window. The isolated fixture exercised genuine Gold correlations through Delta, PostgreSQL and Streamlit.
+
+Host CPU utilization was 99.1–100% with a 99.8% median. Used memory ranged from 7.42 to 9.52 GiB and the cgroup recorded no OOM event. Workspace disk use increased from 17.37 to 18.21 GiB. Host counters increased by 4.27 GiB read and 22.61 GiB written. In a 45-second interval, Spark consumed 2.58 core-equivalents, other tracked application processes used 0.35, Kafka and PostgreSQL used 0.11 combined, and the host averaged 0.008 idle core. I/O wait averaged 0.004 core in that interval. Short-lived and other host work account for the remaining CPU time.
+
+The last five minutes after news Silver caught up still showed full-trigger P95 of 12.26 s for stock and 11.62 s for news. These limits persisted with both Kafka topics at zero lag at the verification snapshot and with the dedicated priority callback below two seconds. Under saturated CPU, the largest measured Spark phase was `addBatch`, including the Delta write and related execution work. For the next sizing test, six dedicated vCPUs would allow four Spark slots and two vCPUs for the rest of the measured host load. The minimum capacity that can meet the two-second target remains unmeasured.
+
+In the closed 25-minute event interval from 15:19:00 to 15:44:00 IST, the Bronze and Silver Delta tables contained the same 732,750 unique Nifty tick IDs. PostgreSQL counted the same ticks across 1,250 one-minute bars covering all 50 names. Per-symbol gaps had P50/P95/P99/max of 100.00/111.29/159.18/966.47 ms. Per-symbol minute bars contained 561–596 ticks, with a median of 588. The nominal 100 ms cadence experienced scheduling jitter under load.
+
+## Acceptance status
+
+| Requirement | Result |
+|---|---|
+| Continuously track the 50 Nifty names | All 50 had processed prices throughout the 61 simulation samples. Times within 30 seconds occurred in 50 samples. |
+| Search listed equities by ticker or company name | Verified with ten uncached tickers and an additional company-name selection. |
+| First visible price and available classified news within ten seconds | Partially met. Preview 9/10, classified news 6/7, processed price 0/10. ABB exceeded ten seconds for both its preview and classified headline. |
+| Silver full triggers below two seconds | Failed on all observed nonempty stock and news triggers in the sustained sample. The verifier returned 1. |
+| Bounded broker and Delta consumption lag | Stock Kafka sampled lag stayed at zero. News Kafka and the accumulated Bronze-to-Silver news gap cleared. |
+| 100 ms simulation and tick preservation | Nominal median cadence was 100 ms with an observed 966 ms maximum gap. All 732,750 Bronze ticks in the closed interval matched Silver and PostgreSQL. |
+| Genuine sentiment, deduplication and event-time correlation | Passed with the real models, exact and semantic duplicates, a four-minute-late article and five matched Gold windows. |
+| Durable recovery | The isolated Kafka pause resumed without a duplicate delivery in the final test. Graceful shutdown and replay reused the same Spark checkpoints and kept PostgreSQL counts unchanged. |
+| Dashboard and operational state | Verified loopback health, one running supervisor, company-name selection, all three tabs and the 390 px layout. The simulation remains running. |
+
+Open-market live provider operation was outside this simulation measurement. Older abruptly interrupted runs can retain their last recorded `RUNNING` row. The latest run, active supervisor and loopback health were checked independently. The raw measurements and test evidence are in `~/fintel-logs/v6-production-readiness-20261206/`.
