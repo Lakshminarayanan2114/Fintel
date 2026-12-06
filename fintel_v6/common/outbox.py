@@ -16,6 +16,7 @@ class Outbox:
             c.execute('CREATE INDEX IF NOT EXISTS seen_created ON seen(created)')
             c.execute('CREATE TABLE IF NOT EXISTS priority_news(id TEXT PRIMARY KEY, symbol TEXT, body TEXT)')
             c.execute('CREATE INDEX IF NOT EXISTS priority_news_symbol ON priority_news(symbol)')
+            c.execute('CREATE TABLE IF NOT EXISTS urgent_delivery(id TEXT PRIMARY KEY)')
             c.execute("""CREATE TABLE IF NOT EXISTS verification_jobs(
                 id TEXT PRIMARY KEY,body TEXT NOT NULL,aliases TEXT NOT NULL,urgent INTEGER NOT NULL,
                 queued REAL NOT NULL,ready REAL NOT NULL,lease REAL NOT NULL DEFAULT 0,
@@ -50,6 +51,7 @@ class Outbox:
                 row=priority_rows.get((e['article_id'],e['symbol'],e['fetched_at']))
                 if row:
                     c.execute('INSERT OR IGNORE INTO priority_news VALUES(?,?,?)',row)
+                    c.execute('INSERT OR IGNORE INTO urgent_delivery VALUES(?)',(row[0],))
             if verification:
                 c.executemany("""INSERT INTO verification_jobs(id,body,aliases,urgent,queued,ready)
                     VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
@@ -86,7 +88,10 @@ class Outbox:
                                                linger_ms=10,max_block_ms=5000,request_timeout_ms=10000)
                     if not in_flight:
                         with self.db() as c:
-                            rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
+                            if self.kind=='news':
+                                rows=c.execute('SELECT p.* FROM pending p LEFT JOIN urgent_delivery u ON p.id=u.id ORDER BY (u.id IS NOT NULL) DESC,p.rowid LIMIT 64').fetchall()
+                            else:
+                                rows=c.execute('SELECT * FROM pending ORDER BY rowid LIMIT 500').fetchall()
                         for ident,topic,key,body in rows:
                             in_flight[ident]=producer.send(topic,key=key.encode(),value=body.encode())
                     done=[]
@@ -98,6 +103,7 @@ class Outbox:
                         if done:
                             with self.db() as c:
                                 c.executemany('DELETE FROM pending WHERE id=?',done)
+                                if self.kind=='news': c.executemany('DELETE FROM urgent_delivery WHERE id=?',done)
                             sent+=len(done)
                             for ident, in done:
                                 del in_flight[ident]
