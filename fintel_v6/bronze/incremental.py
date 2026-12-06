@@ -117,7 +117,16 @@ def run(kind, stop):
         cap = int(os.getenv('PYTHON_BRONZE_MAX_RECORDS','5000'))
         while not stop.is_set():
             started,timer=now(),time.perf_counter()
-            records=consumer.poll(timeout_ms=500,max_records=cap)
+            # Aggregate arrivals into a bounded interval instead of writing one
+            # tiny Delta file for every immediately available Kafka poll.
+            records={}
+            deadline=time.monotonic()+float(os.getenv('PYTHON_BRONZE_BATCH_SECONDS','0.75'))
+            total=0
+            while total<cap and not stop.is_set() and time.monotonic()<deadline:
+                chunk=consumer.poll(timeout_ms=max(1,int((deadline-time.monotonic())*1000)),max_records=cap-total)
+                for tp,items in chunk.items():
+                    records.setdefault(tp,[]).extend(items)
+                    total+=len(items)
             rows=[]
             offsets=dict(state['offsets'])
             at=now()
