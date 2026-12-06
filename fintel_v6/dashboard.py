@@ -227,9 +227,21 @@ def analytics(hours):
       WHERE n.symbol=%s AND n.silver_projected_at IS NOT NULL
       AND (n.published_at>=now()-interval '30 days' OR n.available_at>=now()-interval '30 days')
       ORDER BY n.available_at DESC LIMIT 1000""",(symbol,))
-    # One price series, finalized Gold closes followed by minute-bar observations.
+    # Finalized Gold closes, recent processed minute closes, then the latest
+    # committed Silver samples. No producer preview or fabricated prices.
+    samples=frame(query("""SELECT event_time,price FROM (
+        SELECT event_time,price FROM market_samples WHERE symbol=%s
+        AND sample_at>=now()-interval '15 minutes' ORDER BY sample_at DESC LIMIT 900
+        ) q ORDER BY event_time""",(symbol,)))
     provisional_series=live if stock.empty else live[live.event_time>stock.event_time.max()] if not live.empty else live
     series=pd.concat([stock,provisional_series],ignore_index=True)
+    if not samples.empty:
+        tail=samples if series.empty else samples[samples.event_time>series.event_time.max()]
+        series=pd.concat([series,tail],ignore_index=True)
+    if not series.empty:
+        series=series.dropna(subset=['event_time','price']).sort_values('event_time')
+        cutoff=series.event_time.max()-pd.Timedelta(hours=hours)
+        series=series[series.event_time>=cutoff]
     fig=go.Figure()
     if not series.empty:
         series=series.dropna(subset=['event_time','price']).drop_duplicates('event_time',keep='last').sort_values('event_time')
@@ -238,7 +250,7 @@ def analytics(hours):
             at=row.event_time
             if prior is not None and (at-prior).total_seconds()>120: x.append(None);y.append(None)
             x.append(at.tz_localize(None));y.append(row.price);prior=at
-        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Price',line=dict(color='#235C96',width=2,shape='linear'),connectgaps=False))
+        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Processed price',line=dict(color='#235C96',width=2,shape='linear'),connectgaps=False))
     # Publication and processing are separate real timestamps.
     event_mode=st.segmented_control('News event time',['Published','Processed'],default='Processed',key='event_time_mode')
     event_mode=event_mode or 'Processed'
@@ -266,8 +278,12 @@ def analytics(hours):
             hovertemplate='%{text}<br>Published %{customdata[1]}<br>Silver projected %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra></extra>'))
     if not series.empty:
         end=series.event_time.max().tz_localize(None)
-        start=end-pd.Timedelta(hours=hours)
-        fig.update_xaxes(range=[start,end],rangeslider=dict(visible=False))
+        start=series.event_time.min().tz_localize(None)
+        pad=max(pd.Timedelta(seconds=2),(end-start)*.015)
+        # Fit actual observations rather than an empty calendar interval.
+        fig.update_xaxes(range=[start-pad,end+pad],rangeslider=dict(visible=False),
+                         uirevision=end.isoformat())
+        fig.update_yaxes(autorange=True,uirevision=end.isoformat())
     fig.update_layout(dragmode='zoom',legend=dict(orientation='h',y=1.08,x=0))
     left,right=st.columns([7,3],gap='small')
     with left:
@@ -276,8 +292,9 @@ def analytics(hours):
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
             if not series.empty: st.plotly_chart(chart_style(fig,340,symbol+str(hours)+event_mode),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False})
             else: st.caption('Waiting for processed stock observations.')
-            st.caption('Gold: 5m / 1m slide / 10m watermark · Recent minute prices are provisional')
-            st.caption(str(sum(r['marker_price'] is not None for r in articles))+' matched news events')
+            st.caption('Gold: 5m / 1m slide / 10m watermark · Recent processed prices are provisional')
+            if not series.empty: st.caption('Latest observation: '+fmt(series.event_time.max()))
+            st.caption(str(sum(r['marker_price'] is not None for r in articles))+' matched news events in selected range')
     with right:
         html(news_panel(news,'Latest news timeline'))
         if not news:
@@ -339,7 +356,7 @@ with nav:
     page=st.segmented_control('Navigation',['Dashboard','Analytics','Audit'],default='Dashboard',label_visibility='collapsed')
 with control:
     refresh=st.toggle('Auto-refresh',value=True)
-interval='2s' if refresh else None
+interval='1s' if refresh else None
 if page=='Analytics':
     left,right=st.columns([4,6])
     with left:
