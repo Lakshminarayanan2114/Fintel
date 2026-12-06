@@ -1,5 +1,6 @@
 """FinTel production dashboard. Preview and processed results are never conflated."""
 import sys,time,os
+from html import escape
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pandas as pd
@@ -13,7 +14,13 @@ from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
 st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
 [data-testid="stMetric"]{border:1px solid #dbe4ee;padding:12px;border-radius:8px}
-[data-testid="stMetricLabel"]{font-size:14px} h1{font-size:1.8rem} h2{font-size:1.25rem}</style>""",unsafe_allow_html=True)
+[data-testid="stMetricLabel"]{font-size:14px} h1{font-size:1.8rem} h2{font-size:1.25rem}
+.market-overview dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem;margin:0 0 .5rem}
+.market-overview dl>div{border:1px solid #dbe4ee;border-radius:8px;padding:.65rem;overflow-wrap:anywhere}
+.market-overview dt{font-size:.875rem}.market-overview dd{margin:0;font-size:1.2rem;font-weight:600;font-variant-numeric:tabular-nums}
+.market-overview p{margin:.25rem 0}.market-overview .observation{font-size:.85rem;color:#475569}
+.market-overview .news-title{margin-top:.75rem}.market-overview a{color:#1d4ed8}
+@media(max-width:750px){.market-overview dl{grid-template-columns:repeat(2,minmax(0,1fr))}}</style>""",unsafe_allow_html=True)
 @st.cache_data(ttl=120,show_spinner=False,max_entries=128)
 def registry(q):
     pat='%'+q.strip()+'%'
@@ -79,54 +86,73 @@ dashboard_tab, analytics_tab, audit_tab=st.tabs(
 @st.fragment(run_every='1s')
 def overview():
     keepalive()
-    with st.container(key='selected-'+symbol):
-        st.subheader(symbol+' · Market movement')
-        quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), market AS (
-            SELECT m.price,m.event_time FROM latest_market m JOIN selected USING(symbol)
-        ), quote AS (
-            SELECT p.price,p.event_time,p.processed FROM (
-                SELECT m.price,m.event_time,true AS processed FROM market m
-                UNION ALL
-                SELECT p.price,p.event_time,false FROM (
-                    SELECT m.price,m.event_time FROM preview_market_samples m JOIN selected USING(symbol)
-                    WHERE m.sample_at>=now()-interval '30 seconds' ORDER BY m.sample_at DESC LIMIT 1
-                ) p
-            ) p ORDER BY (p.processed AND p.event_time>=now()-interval '5 seconds') DESC,
-                p.event_time DESC,p.processed DESC LIMIT 1
-        )
-        SELECT q.*,r.close,p.status,m.price AS processed_price,m.event_time AS processed_time,
-               n.headline,n.url,n.published_at,n.sentiment,np.status AS news_status
-        FROM selected s LEFT JOIN quote q ON true LEFT JOIN market m ON true
-        LEFT JOIN reference_prices r USING(symbol)
-        LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
-        LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
-        LEFT JOIN LATERAL (
-            SELECT headline,url,published_at,sentiment FROM news
-            WHERE symbol=s.symbol ORDER BY published_at DESC LIMIT 1
-        ) n ON true""",(symbol,))[0]
-        close=quote['close']
-        market_price=quote['price']
-        state='Pending'
-        if market_price is not None:
-            state=('Processed' if quote['processed'] else 'Producer preview') if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
-        elif quote['status']=='UNAVAILABLE':
-            state='Unavailable'
-        c=st.columns(4)
-        c[0].metric('Current price',price(market_price))
-        c[1].metric('Previous close',price(close))
-        c[2].metric('Change vs close',f"{100*(market_price/close-1):+.3f}%" if market_price is not None and close else '—')
-        c[3].metric('Price status',state)
-        if quote['event_time'] is not None: st.caption('Last market observation: '+fmt(quote['event_time']))
-        if quote['processed_time'] is not None and not quote['processed']:
-            st.caption(f"Latest processed price: {price(quote['processed_price'])} · {fmt(quote['processed_time'])}")
-        st.subheader(symbol+' · Classified news')
-        if quote['headline']:
-            st.link_button(quote['headline'],quote['url'])
-            st.caption(f"{quote['sentiment'].title()} · {fmt(quote['published_at'])}")
-        elif quote['news_status']=='UNAVAILABLE':
-            st.info('The news provider is currently unavailable.')
-        else:
-            st.info('No classified articles available for this company yet.')
+    quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), market AS (
+        SELECT m.price,m.event_time FROM latest_market m JOIN selected USING(symbol)
+    ), quote AS (
+        SELECT p.price,p.event_time,p.processed FROM (
+            SELECT m.price,m.event_time,true AS processed FROM market m
+            UNION ALL
+            SELECT p.price,p.event_time,false FROM (
+                SELECT m.price,m.event_time FROM preview_market_samples m JOIN selected USING(symbol)
+                WHERE m.sample_at>=now()-interval '30 seconds' ORDER BY m.sample_at DESC LIMIT 1
+            ) p
+        ) p ORDER BY (p.processed AND p.event_time>=now()-interval '5 seconds') DESC,
+            p.event_time DESC,p.processed DESC LIMIT 1
+    )
+    SELECT q.*,r.close,p.status,m.price AS processed_price,m.event_time AS processed_time,
+           n.headline,n.url,n.published_at,n.sentiment,np.status AS news_status
+    FROM selected s LEFT JOIN quote q ON true LEFT JOIN market m ON true
+    LEFT JOIN reference_prices r USING(symbol)
+    LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
+    LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
+    LEFT JOIN LATERAL (
+        SELECT headline,url,published_at,sentiment FROM news
+        WHERE symbol=s.symbol ORDER BY published_at DESC LIMIT 1
+    ) n ON true""",(symbol,))[0]
+    close=quote['close']
+    market_price=quote['price']
+    state='Pending'
+    if market_price is not None:
+        state=('Processed' if quote['processed'] else 'Producer preview') if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
+    elif quote['status']=='UNAVAILABLE':
+        state='Unavailable'
+    change = f"{100*(market_price/close-1):+.3f}%" if market_price is not None and close else '—'
+    observation = fmt(quote['event_time'])
+    processed_label = ''
+    if quote['processed_time'] is not None and not quote['processed']:
+        processed_label = (f'<p class="observation">Latest processed price: {price(quote["processed_price"])}'
+                           f' · {fmt(quote["processed_time"])}</p>')
+    if quote['headline']:
+        headline = escape(quote['headline'])
+        url = quote['url'] or ''
+        title = (f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{headline}</a>'
+                 if url.lower().startswith(('https://', 'http://')) else headline)
+        article = f'<p>{title}</p><p class="observation">{escape(quote["sentiment"].title())} · {fmt(quote["published_at"])}</p>'
+    elif quote['news_status']=='UNAVAILABLE':
+        article = '<p>The news provider is currently unavailable.</p>'
+    else:
+        article = '<p>No classified articles available for this company yet.</p>'
+
+    # Write the symbol and its values together so a rerun cannot present the
+    # preceding company's quote or headline under the newly selected heading.
+    name = escape(symbol)
+    processed_time = quote['processed_time'].isoformat() if quote['processed_time'] else ''
+    market_time = quote['event_time'].isoformat() if quote['event_time'] else ''
+    st.html(f"""
+        <section class="market-overview" data-symbol="{name}" data-processed-time="{processed_time}" data-market-time="{market_time}">
+            <h2>{name} · Market movement</h2>
+            <dl>
+                <div><dt>Current price</dt><dd data-quote="price">{price(market_price)}</dd></div>
+                <div><dt>Previous close</dt><dd>{price(close)}</dd></div>
+                <div><dt>Change vs close</dt><dd>{change}</dd></div>
+                <div><dt>Price status</dt><dd data-quote="status">{state}</dd></div>
+            </dl>
+            <p class="observation">Last market observation: {observation}</p>
+            {processed_label}
+            <h2 class="news-title">{name} · Classified news</h2>
+            {article}
+        </section>
+    """)
 
 @st.fragment(run_every='8s')
 def company_overview():

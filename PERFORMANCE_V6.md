@@ -60,4 +60,43 @@ The final recovery test paused the private broker for 15 seconds with the simula
 
 The first Arrow fixture run reproduced a control-only schema edge case. Pandas inferred an absent embedding column as float, which also broke PySpark's row fallback. Building the frame from explicit field values preserves null arrays and integer Kafka offsets. The follow-up fixture passed Kafka through PostgreSQL and restarted on the same checkpoints. Reads of Delta log actions and active Parquet files verified 11 stock deliveries to 10 unique Silver ticks, three news deliveries to one canonical FinBERT result, one exact duplicate and one MiniLM semantic duplicate, and five Gold rows containing ten ticks and one article each. PostgreSQL matched the fixture counts. The isolated full-trigger stock observations were 3.16, 3.39 and 4.48 s. Isolated news triggers ranged from 1.13 to 4.70 s. The smallest news trigger was a warm, one-record batch.
 
-The optimized experiment keeps the four execution slots and original state partition count. It uses 256 news offsets per Bronze trigger and 16 Bronze files per news Silver trigger to test sustained drain. Gold runs on a 15-second trigger and the stock reject stream on a 60-second trigger to reduce scheduling and commit frequency. These overrides preserve checkpoint paths, event-time watermarks and window definitions. The existing launcher defaults are still available for comparison.
+The optimized experiment keeps the four execution slots and original state partition count. It uses 256 news offsets per Bronze trigger and 16 Bronze files per news Silver trigger to test sustained drain. Gold runs on a 15-second trigger and the stock reject stream on a 60-second trigger to reduce scheduling and commit frequency. These settings preserve checkpoint paths, event-time watermarks and window definitions. The four-core complete launcher now uses the tested values. The baseline can be reproduced with `NEWS_MAX_OFFSETS_OVERRIDE=64 NEWS_MAX_FILES_OVERRIDE=4 GOLD_TRIGGER_SECONDS=5 STOCK_REJECT_TRIGGER_SECONDS=30`.
+
+## First six warmed minutes of the optimized profile
+
+The same-duration comparison ran 15:17:52–15:23:52 IST with browser traffic and retained checkpoints. RSS arrivals differed between the two intervals. The runtime settings and code changes were deployed together, so this full-pipeline comparison measures the combined effect.
+
+| Stage | Nonempty batches | Inputs/s | P50 | P95 | P99 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| Silver stock full trigger | 28 | 528.70 | 11.68 s | 19.56 s | 21.96 s | 22.56 s |
+| Silver news full trigger | 30 | 27.81 | 10.73 s | 16.13 s | 18.52 s | 19.44 s |
+| Silver news callback | 31 | 28.73 | 8.17 s | 13.60 s | 16.05 s | 17.09 s |
+| Bronze stock | 50 | 529.62 | 6.64 s | 12.69 s | 15.43 s | 16.18 s |
+| Bronze news | 52 | 36.78 | 6.14 s | 11.38 s | 16.49 s | 19.60 s |
+
+The news Kafka lag decreased from 18,073 to 5,060, versus a reduction of 1,680 records in the baseline window. Stock lag remained zero. The news Delta version difference fell from 638 to 527. All 50 Nifty processed prices were within 30 seconds in eight of 13 samples versus one of 13 baseline samples.
+
+News write P95 fell from 17.66 s to 11.29 s while Silver completed more than 22 times as many inputs per second. News decisions P95 increased to 4.09 s with larger batches. Spark `addBatch` P95 was 15.17 s for stock and 13.83 s for news. Every observed nonempty Silver trigger still exceeded two seconds. The stock P95 barely changed and stock P99 increased. CPU remained 99.9–100%, with 3.03 s of additional JVM GC in a 60-second sample and no full GC.
+
+The isolated fixture rendered the FinBERT article and five matched Gold sentiment points in Chromium against a temporary loopback-only Streamlit app. The optimized simulation rejected a second supervisor launch, and all infrastructure bindings and Streamlit health were verified on loopback.
+
+## Browser acceptance
+
+An early optimized sweep caught a previous symbol's processed quote momentarily visible under a new symbol heading. Those ambiguous observations were excluded. The one-second fragment now sends the symbol, current quote, latest processed quote and headline in one HTML element. The final Chromium sweep selected ten previously uncached, non-prefetched listed equities. Quote timestamps had to follow Enter and each classified headline URL had to match that symbol's PostgreSQL record with an availability time after Enter. The observation window was 40 seconds. Times are in seconds.
+
+| Symbol | Producer preview | Processed price | Classified headline |
+|---|---:|---:|---:|
+| ABB | 10.15 | — | 10.15 |
+| ARE&M | 8.35 | 37.34 | 8.35 |
+| BAJAJHLDNG | 7.11 | 31.87 | No trusted result |
+| BALKRISIND | 6.40 | 26.48 | 6.40 |
+| BOSCHLTD | 5.08 | 22.25 | 5.08 |
+| CESC | 5.27 | 32.14 | 5.27 |
+| IRCTC | 8.32 | 32.31 | 8.32 |
+| JKCEMENT | 7.05 | 26.31 | 7.25 |
+| JUBLFOOD | 6.45 | 30.77 | No trusted result |
+| JYOTHYLAB | 7.21 | 19.42 | No trusted result |
+
+Nine of ten previews and six of seven available classified headlines arrived within 10 seconds. None of the ten processed price results met 10 seconds, and one was outside the observation window. Among observed results, preview P50/P95/P99/max were 7.08/9.34/9.99/10.15 seconds, processed price values were 30.77/35.32/36.93/37.34 seconds, and classified headline values were 7.25/9.61/10.04/10.15 seconds. Missing observations are excluded from percentiles and included in requirement counts.
+
+Chromium also selected TCS by company name, visited Dashboard, Analytics and Audit, and measured document width equal to the 390 px viewport. Both the simulation pages and the isolated Gold chart ran without a Streamlit exception.

@@ -31,7 +31,7 @@ Edit .env.v6 before starting. Replace CHANGE_ME in both database URL and Postgre
 
 Open http://127.0.0.1:8501. Ctrl+C stops processes; allow shutdown to finish. To stop only V6 Compose services without deleting data:
 
-    docker compose --env-file .env.v6 -f compose.v6.yml -p fintelv6 down
+    docker compose --env-file .env.v6 -f compose.v6.yml -p fintelv6 stop
 
 ## 4. Codespaces
 
@@ -80,7 +80,7 @@ Test from Codespace after venv setup:
 
 This starts Kafka in Codespaces, writes to your laptop database, and the cloud dashboard reads it through the tunnel. pgAdmin on the laptop uses port 5432, not 15432. The app creates fintel_v6_sim or fintel_v6_live. If you want to run Streamlit on the laptop instead, install the local branch, set its DB URL to port 5432 and the same LIVE_TICK mode, then use the local venv to run:
 
-    python -m streamlit run fintel_v6/dashboard.py
+    python -m streamlit run fintel_v6/dashboard.py --server.address 127.0.0.1
 
 Do not start a second ETL against the same schema/checkpoints. Keep the laptop awake and the tunnel connected.
 
@@ -93,6 +93,8 @@ LIVE_TICK=false: GBM 100 ms nominal per active symbol, initialized using last co
 News polls each tracked company every 600 seconds. A fresh selection gets a reserved RSS fetch worker. It queries the company name and ticker separately in parallel, preserving both responses in the raw outbox. RSS publisher identity and company relevance are checked before classification. Unverified links can appear in discovery. The Silver ledger records rejected entries, and Kafka and Bronze retain the raw payloads. Provider availability and article coverage vary by company.
 
 Eligible search articles enter a durable priority queue in the same SQLite transaction as the raw outbox rows. The engine drains this queue independently of the normal Spark backlog, one article per queued company per pass. One PostgreSQL decision per symbol and content hash coordinates both paths. It stores genuine model results and reserves a single Kafka source position for the canonical Silver row. The priority worker projects the article to PostgreSQL immediately. The ordinary Kafka → Bronze → Silver → Gold path reuses the decision when the delivery arrives. Gold still uses publication time and its own watermark. A priority retry after SQL commit preserves the first availability timestamp.
+
+Each completed priority RSS response reaches the outbox even if a parallel query is still pending. The Kafka sender keeps unresolved requests in flight and removes SQLite rows only after acknowledgment. Producer-session idempotence covers Kafka client retries. Replay after an interrupted process uses durable event identities, Delta transaction IDs and the PostgreSQL serving ledger.
 
 FinBERT defaults to ProsusAI/finbert and MiniLM to all-MiniLM-L6-v2. Set FINBERT_PATH or MINILM_PATH for compatible local checkpoints, and MODEL_DEVICE to override automatic device selection. The engine warms both models once. Matching uses indexed, per-company candidates within 48 hours of publication and at most 50,000 vectors per query by default. Small sets use NumPy cosine, and larger sets use FAISS HNSW with an exact cosine and financial-fact check. Set SEMANTIC_ENABLED=false for an explicit exact-only run. A slow batch does not disable MiniLM. Upgrading imports recent decisions from existing Silver once per checkpoint lineage.
 
@@ -182,3 +184,5 @@ Five-minute sliding / one-minute slide / ten-minute watermark implemented in Gol
 
 ## Complete dashboard profile (Codespaces)
 Stop preview mode before starting. The reference benchmark profile uses 4 cores and 16 GiB. Run `bash scripts/run-v6-complete.sh` with the existing storage and environment. The launcher selects simulation mode and uses local[4] and a 3 GiB heap on the four-core profile. It uses smaller settings on machines with fewer cores. It retains all Nifty 50 subscriptions, enables previews, and advances Gold watermarks with clock records. A filesystem lock guards against a second Linux supervisor using the same mode and data directory. The combined news and Gold serving query uses an independent checkpoint and can rebuild its SQL projections idempotently. Stock serving keeps its checkpoint because its SQL counters are additive. For a backlog-only run, set `V6_REPLAY_ONLY=true` when invoking `bash scripts/start-v6.sh`. The verifier reports persisted outputs and observed Silver timings for the latest run. Finalized results follow the event-time watermark, with a missing value in windows that have no matching news.
+
+The four-core complete profile reads up to 256 news offsets per Bronze trigger and up to 16 Bronze news files per Silver trigger. Gold triggers every 15 seconds and the stock reject stream every 60 seconds. Override these settings with `NEWS_MAX_OFFSETS_OVERRIDE`, `NEWS_MAX_FILES_OVERRIDE`, `GOLD_TRIGGER_SECONDS` and `STOCK_REJECT_TRIGGER_SECONDS`. Trigger cadence is independent of the five-minute window, one-minute slide and ten-minute watermark. Keep the state partition count from the existing checkpoints.
