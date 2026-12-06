@@ -1,4 +1,4 @@
-import logging,signal,threading,subprocess
+import logging,signal,threading,subprocess,os
 from .common.settings import log_setup, flag, DATA
 from .common.spark import session,scheduler_pool
 from .bronze import job as bronze
@@ -78,6 +78,9 @@ def main():
                               ('gold_stock',DATA/'gold'/'stock'),('gold_join',DATA/'gold'/'joined')):
                 worker(projection.run_source,kind,path)
         LOG.info('=========== ALL %d STREAMING QUERIES STARTED ===========',len(queries))
+        if flag('V6_START_PRODUCERS_AFTER_ENGINE') and os.getenv('FINTEL_RUN_ID'):
+            from .bronze.incremental import atomic_json
+            atomic_json(DATA/'engine-ready.json',{'run_id':os.environ['FINTEL_RUN_ID']})
         while not stop.wait(1):
             for q in queries:
                 if not q.isActive:
