@@ -11,7 +11,7 @@ from .publisher_feeds import configured_feeds, entries_for
 from .verification import start as start_verification, jobs as verification_jobs
 from .outbox import Outbox
 from .preview import Preview
-from .db import execute
+from .db import execute,query
 from ..audit.log import record
 LOG=logging.getLogger(__name__)
 def status(symbol,kind,state,detail=''):
@@ -38,6 +38,17 @@ def run(kind,stop):
     verification = start_verification(out,topic,stop) if kind == 'news' and not flag('V6_RSS_DIRECT') else None
     if kind == 'news':
         policy(os.getenv('NEWS_PUBLISHER_POLICY', '{}'))
+        # Resume the scheduled polling cadence after a process restart. The
+        # successful fetch has already persisted its events in the outbox.
+        # Explicit subscription requests still bypass this schedule.
+        try:
+            mono=time.monotonic()
+            for item in query("SELECT symbol,updated_at FROM provider_status WHERE kind='news' AND status='FETCHED'"):
+                age=max(0.,(now()-item['updated_at']).total_seconds())
+                if age<NEWS_INTERVAL:
+                    last[item['symbol']]=mono-age
+        except Exception:
+            LOG.exception('Could not restore news polling cadence; normal fetch will proceed')
 
     def publish_news(entries, aliases, urgent):
         if flag('V6_RSS_DIRECT'):
