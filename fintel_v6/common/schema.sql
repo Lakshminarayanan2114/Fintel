@@ -53,11 +53,14 @@ CREATE TABLE IF NOT EXISTS news_publications(
     verified_at timestamptz NOT NULL, processed_at timestamptz NOT NULL,
     category text NOT NULL, PRIMARY KEY(symbol,article_id)
 );
+ALTER TABLE news_publications ALTER COLUMN publisher_published_at DROP NOT NULL;
+ALTER TABLE news_publications ALTER COLUMN verified_at DROP NOT NULL;
+ALTER TABLE news_publications ADD COLUMN IF NOT EXISTS timestamp_source text NOT NULL DEFAULT 'PUBLISHER_VERIFIED';
 CREATE OR REPLACE VIEW verified_news AS
     SELECT n.*,p.original_url,p.rss_published_at,p.publisher_published_at,p.publisher_modified_at,
-           p.discovered_at,p.verified_at,p.processed_at,p.category
+           p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source
     FROM news n JOIN news_publications p USING(symbol,article_id)
-    WHERE n.published_at=p.publisher_published_at;
+    WHERE n.published_at=coalesce(p.publisher_published_at,p.rss_published_at);
 CREATE TABLE IF NOT EXISTS news_verification_epoch(
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), started_at timestamptz NOT NULL DEFAULT now()
 );
