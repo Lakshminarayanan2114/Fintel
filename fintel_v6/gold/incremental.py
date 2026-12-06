@@ -78,9 +78,22 @@ def run_source(kind, source, stop):
         old_qid=serving.lineage('serving_stock')
         version=committed_version(cp,old_qid,source)
     else:
-        # These three projections are upserts, not additive counters.
-        # Replaying retained versions is safe and keeps all historical rows.
+        # Upsert projections can resume at the last fully acknowledged
+        # multi-source Spark offset. If a batch was only partially consumed,
+        # replay its entire version; primary-key upserts are idempotent.
+        cp=DATA/'checkpoints'/'serving_news_gold_v2'
+        commits=[int(p.name) for p in (cp/'commits').glob('*') if p.name.isdigit()]
         version=0
+        if commits:
+            index={'news':0,'gold_stock':1,'gold_join':2}[kind]
+            lines=(cp/'offsets'/str(max(commits))).read_text().splitlines()
+            raw=lines[2+index]
+            if raw!='-':
+                offset=json.loads(raw)
+                if offset['reservoirId']!=table_id:
+                    raise RuntimeError('Combined serving Delta identity mismatch')
+                if not offset.get('isStartingVersion'):
+                    version=int(offset['reservoirVersion'])
     def persist():
         atomic_json(state_path,dict(table_id=table_id,next_version=version))
     persist()
