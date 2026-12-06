@@ -1,5 +1,5 @@
-"""Search-first dashboard; only the selected page executes its queries."""
-import sys,time
+"""FinTel production dashboard. Preview and processed results are never conflated."""
+import sys,time,os
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import pandas as pd
@@ -8,145 +8,215 @@ from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v6.common.db import query
 from fintel_v6.common.nse import subscribe,renew
-from fintel_v6.common.settings import MODE,IST,now
+from fintel_v6.common.settings import MODE,IST,now,flag
 
-st.set_page_config(page_title='FinTel V6',layout='wide')
-st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1550px}
-[data-testid="stMetric"]{border:1px solid #dde5ef;padding:12px;border-radius:8px}
+st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
+st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
+[data-testid="stMetric"]{border:1px solid #dbe4ee;padding:12px;border-radius:8px}
 [data-testid="stMetricLabel"]{font-size:14px} h1{font-size:1.8rem} h2{font-size:1.25rem}</style>""",unsafe_allow_html=True)
-@st.cache_data(ttl=120,show_spinner=False)
+@st.cache_data(ttl=120,show_spinner=False,max_entries=128)
 def registry(q):
     pat='%'+q.strip()+'%'
     return query("""SELECT symbol,name FROM securities WHERE listed AND (symbol ILIKE %s OR name ILIKE %s)
         ORDER BY (upper(symbol)=upper(%s)) DESC,nifty50 DESC,symbol LIMIT 25""",(pat,pat,q.strip()))
 @st.cache_data(ttl=2,show_spinner=False,max_entries=128)
 def cached(sql,args=()): return query(sql,args)
-def frame(rows): return pd.DataFrame(rows)
-def display_time(v):
-    if v is None: return '—'
-    return v.astimezone(IST).strftime('%d %b %H:%M:%S IST')
+def frame(rows):
+    df=pd.DataFrame(rows)
+    for c in df.columns:
+        if c.endswith('_at') or c.endswith('_time') or c in ('window_start','window_end','bar_end','sample_at'):
+            if not df.empty: df[c]=pd.to_datetime(df[c],utc=True,errors='coerce').dt.tz_convert(IST)
+    return df
+def table(rows):
+    df=rows if isinstance(rows,pd.DataFrame) else frame(rows)
+    st.dataframe(df,hide_index=True,width='stretch',column_config={'url':st.column_config.LinkColumn('Article',display_text='Open article')} if 'url' in df else None)
+def fmt(v):
+    return v.astimezone(IST).strftime('%d %b %H:%M:%S IST') if v is not None else '—'
+def price(v):
+    return f'₹{v:,.4f}' if v is not None else '—'
+def chart_style(fig,h,key):
+    fig.update_layout(height=h,template='plotly_white',uirevision=key,margin=dict(l=12,r=12,t=15,b=20),hovermode='x unified')
+    return fig
 st.title('FinTel | Market intelligence')
-st.caption(('SIMULATION — synthetic prices, not actual exchange data' if MODE=='sim' else 'LIVE — provider observations; snapshots are not new trades')+' · India Standard Time')
-q=st.text_input('Search any NSE-listed equity by ticker or company name',placeholder='e.g. SUZLON or Tata Power')
+st.caption(('SIMULATION · GBM synthetic prices, not actual trades' if MODE=='sim' else 'LIVE · provider observations')+' · IST')
+if flag('V6_PREVIEW_ONLY'): st.warning('Diagnostic preview only: Silver and Gold are not running.')
+elif flag('V6_REPLAY_ONLY'): st.info('Backlog recovery only: new producers are stopped.')
+q=st.text_input('Search any NSE-listed equity',placeholder='RELIANCE, TCS, SUZLON…')
 if 'symbol' not in st.session_state: st.session_state.symbol='RELIANCE'
-try:
-    if q.strip():
-        matches=registry(q)
-        if not matches: st.info('No matching listed equity.')
-        exact=[r for r in matches if r['symbol'].casefold()==q.strip().casefold()]
-        if exact and st.session_state.get('activated')!=exact[0]['symbol']:
-            subscribe(exact[0]['symbol']); st.session_state.symbol=exact[0]['symbol']; st.session_state.activated=exact[0]['symbol']
-        elif not exact:
-            for r in matches[:8]:
-                if st.button(r['symbol']+' · '+r['name'],key='pick-'+r['symbol']):
-                    subscribe(r['symbol']); st.session_state.symbol=r['symbol']; st.session_state.activated=r['symbol']
-    symbol=st.session_state.symbol
-except Exception as exc:
-    st.error('Registry/database unavailable: '+type(exc).__name__); st.stop()
+if q.strip():
+    matches=registry(q)
+    exact=[r for r in matches if r['symbol'].casefold()==q.strip().casefold()]
+    if exact: chosen=exact[0]['symbol']
+    elif matches:
+        labels={r['symbol']:r['symbol']+' · '+r['name'] for r in matches}
+        chosen=st.selectbox('Matching securities',list(labels),format_func=labels.get,index=None,placeholder='Select company')
+    else: chosen=None; st.info('No matching listed equity.')
+    if chosen and st.session_state.get('activated')!=chosen:
+        subscribe(chosen); st.session_state.symbol=chosen; st.session_state.activated=chosen
+        st.session_state.search_started=now(); st.session_state.last_renew=time.monotonic()
+symbol=st.session_state.symbol
 def keepalive():
     if time.monotonic()-st.session_state.get('last_renew',-1e9)>120:
         renew(symbol); st.session_state.last_renew=time.monotonic()
+def status_line():
+    r=cached('SELECT run_id,status,started_at,completed_at FROM pipeline_runs ORDER BY started_at DESC LIMIT 1')
+    st.caption('Last refreshed: '+fmt(now())+(' · Run: '+r[0]['status'] if r else ' · No run recorded'))
+def prices():
+    return cached("""SELECT sample_at,price,event_time FROM preview_market_samples
+        WHERE symbol=%s AND sample_at>=now()-interval '15 minutes' ORDER BY sample_at LIMIT 1200""",(symbol,))
+def processed_prices():
+    return cached("""SELECT sample_at,price,event_time FROM (SELECT sample_at,price,event_time FROM market_samples
+        WHERE symbol=%s ORDER BY sample_at DESC LIMIT 600) p ORDER BY sample_at""",(symbol,))
+def discovery(all_symbols=False):
+    where='' if all_symbols else 'AND p.symbol=%s'
+    return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at,p.source_status,p.discovered_at
+        FROM preview_news p WHERE NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
+        """+where+""" ORDER BY p.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
+def classified(all_symbols=False):
+    where='' if all_symbols else 'WHERE n.symbol=%s'
+    return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.sentiment,round(n.score::numeric,3) AS score,n.available_at
+        FROM news n """+where+""" ORDER BY n.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
 page=st.radio('Navigation',['Dashboard','Analytics','Audit'],horizontal=True,label_visibility='collapsed')
 @st.fragment(run_every='2s')
 def overview():
-    keepalive()
-    last=cached('SELECT * FROM latest_market WHERE symbol=%s',(symbol,))
-    states=cached('SELECT kind,status,detail,updated_at FROM provider_status WHERE symbol=%s',(symbol,))
-    ref=cached('SELECT * FROM reference_prices WHERE symbol=%s',(symbol,))
-    st.subheader(symbol)
+    keepalive(); status_line()
+    summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now())),
+        recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
+        SELECT (SELECT count(*) FROM active) AS companies,
+        (SELECT count(DISTINCT p.symbol) FROM preview_market_samples p JOIN active a USING(symbol) WHERE p.sample_at>=now()-interval '30 seconds') AS fresh,
+        count(*) FILTER(WHERE sentiment='positive') AS positive,count(*) FILTER(WHERE sentiment='negative') AS negative,
+        count(*) FILTER(WHERE sentiment='neutral') AS neutral FROM recent""")[0]
+    c=st.columns(5)
+    for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh producer quotes','Positive news · 24h','Negative news · 24h','Neutral news · 24h')):
+        col.metric(label,summary[k])
+    st.subheader(symbol+' · Market movement')
+    live=frame(prices()); processed=frame(processed_prices())
+    ref=cached('SELECT close FROM reference_prices WHERE symbol=%s',(symbol,))
+    current=live.iloc[-1] if not live.empty else None
+    last=processed.iloc[-1] if not processed.empty else None
+    close=ref[0]['close'] if ref else None
     c=st.columns(4)
-    c[0].metric('Processed price',f"₹{last[0]['price']:,.4f}" if last else 'Pending')
-    c[1].metric('Previous close',f"₹{ref[0]['close']:,.2f}" if ref else '—')
-    c[2].metric('Source',last[0]['source'] if last else 'Fetching')
-    c[3].metric('Observed',display_time(last[0]['event_time']) if last else '—')
-    if not last: st.info('Initial quote requested. Prices appear when a valid provider observation reaches Silver and serving.')
-    samples=frame(cached("""SELECT sample_at,price FROM market_samples WHERE symbol=%s
-        AND sample_at>=now()-interval '10 minutes' ORDER BY sample_at LIMIT 1200""",(symbol,)))
-    # Show actual producer samples separately from verified Silver output.
-    preview=frame(cached("""SELECT sample_at,price,source FROM preview_market_samples WHERE symbol=%s
-        AND sample_at>=now()-interval '10 minutes' ORDER BY sample_at LIMIT 1200""",(symbol,)))
-    if last:
-        age=max(0,(now()-last[0]['event_time']).total_seconds())
-        if age>15: st.warning(f"Processed price is {age:.0f}s old — pipeline may be catching up.")
-    if not preview.empty:
-        st.caption("Producer preview · actual generated GBM ticks in simulation / provider observations in live mode · queued for Kafka, not Silver/Gold")
-        chart=go.Figure(go.Scatter(x=pd.to_datetime(preview.sample_at,utc=True).dt.tz_convert(IST),y=preview.price,mode='lines',name='Producer preview'))
-        chart.update_layout(height=250,template='plotly_white',margin=dict(l=15,r=15,t=10,b=15),uirevision=symbol,yaxis=dict(tickformat='.4f'))
-        st.metric('Latest producer price',f"₹{preview.iloc[-1].price:,.4f}")
-        st.caption('Producer event: '+display_time(pd.to_datetime(preview.iloc[-1].sample_at).to_pydatetime()))
-        st.plotly_chart(chart,width='stretch',key='preview-price')
-    if samples.empty:
-        samples=frame(cached("""SELECT sample_at,price FROM
-            (SELECT sample_at,price FROM market_samples WHERE symbol=%s ORDER BY sample_at DESC LIMIT 300) t
-            ORDER BY sample_at""",(symbol,)))
-        if not samples.empty: st.caption("Last available processed prices — historical, not live.")
-    if not samples.empty:
-        st.caption("Silver / PostgreSQL processed prices")
-        chart=go.Figure(go.Scatter(x=pd.to_datetime(samples.sample_at,utc=True).dt.tz_convert(IST),y=samples.price,mode='lines+markers',name='Observed price',connectgaps=False))
-        chart.update_layout(height=260,template='plotly_white',margin=dict(l=15,r=15,t=10,b=15),uirevision=symbol)
-        st.plotly_chart(chart,width='stretch')
-    if states: st.dataframe(frame(states),hide_index=True,width='stretch')
-    news=cached("""SELECT headline,publisher,url,published_at,available_at,sentiment,round(score::numeric,3) AS score
-        FROM news WHERE symbol=%s ORDER BY published_at DESC LIMIT 50""",(symbol,))
-    if not news: st.info('No classified trusted articles yet. Discovery and NLP run independently.')
-    else: st.dataframe(frame(news),hide_index=True,width='stretch',column_config={'url':st.column_config.LinkColumn('Article',display_text='Open article')})
-    st.subheader('Discovered news — not yet classified')
-    discovered=cached("""SELECT p.headline,p.publisher,p.url,p.published_at,p.discovered_at FROM preview_news p
-        WHERE p.symbol=%s AND NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
-        ORDER BY p.published_at DESC LIMIT 50""",(symbol,))
-    if discovered:
-        st.caption('Source/relevance screened discovery only; may later be rejected or deduplicated. No sentiment assigned.')
-        st.dataframe(frame(discovered),hide_index=True,width='stretch',column_config={'url':st.column_config.LinkColumn('Article',display_text='Open article')})
-    else: st.caption('No source-screened discovery results for this symbol yet.')
-    alerts=cached('SELECT created_at,score,price,price_time,status FROM alerts WHERE symbol=%s ORDER BY created_at DESC LIMIT 20',(symbol,))
-    st.subheader('Preliminary informational alerts')
-    if alerts: st.dataframe(frame(alerts),hide_index=True,width='stretch')
+    c[0].metric('Incoming price',price(float(current.price)) if current is not None else 'Pending')
+    c[1].metric('Previous close',price(close))
+    c[2].metric('Change vs close',f'{100*(float(current.price)/close-1):+.3f}%' if current is not None and close else '—')
+    c[3].metric('Processed price',price(float(last.price)) if last is not None else 'Pending')
+    if current is not None:
+        st.caption('Incoming observation: '+fmt(current.event_time.to_pydatetime())+' · Producer sample, not Gold')
+        requested=st.session_state.get('search_started')
+        if requested and current.event_time.to_pydatetime()>=requested:
+            first=cached('SELECT min(sample_at) AS t FROM preview_market_samples WHERE symbol=%s AND event_time>=%s',(symbol,requested))[0]['t']
+            if first: st.caption(f'First retained incoming sample after search: {max(0,(first-requested).total_seconds()):.1f}s (sample time, not browser delivery)')
+    if last is not None: st.caption('Last processed observation: '+fmt(last.event_time.to_pydatetime()))
+    if not live.empty or not processed.empty:
+        fig=go.Figure()
+        if not live.empty: fig.add_trace(go.Scatter(x=live.sample_at,y=live.price,name='Incoming GBM / provider',mode='lines'))
+        if not processed.empty:
+            p=processed[processed.sample_at>=pd.Timestamp(now())-pd.Timedelta(minutes=15)]
+            if not p.empty: fig.add_trace(go.Scatter(x=p.sample_at,y=p.price,name='Processed Silver price',mode='lines'))
+            elif live.empty: fig.add_trace(go.Scatter(x=processed.sample_at,y=processed.price,name='Historical processed price',mode='lines+markers'))
+        fig.update_yaxes(tickformat='.4f')
+        st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
+    else: st.info('Awaiting a provider observation for this company.')
+    st.subheader('Company and news overview')
+    table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now())),
+        counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
+        count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
+        FROM news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
+        SELECT a.symbol,a.name,a.nifty50,p.price AS incoming_price,m.price AS processed_price,
+        coalesce(c.positive,0) AS positive,coalesce(c.negative,0) AS negative,coalesce(c.neutral,0) AS neutral,
+        n.headline,n.sentiment,n.url,n.published_at FROM a
+        LEFT JOIN counts c USING(symbol) LEFT JOIN latest_market m USING(symbol)
+        LEFT JOIN LATERAL(SELECT price FROM preview_market_samples WHERE symbol=a.symbol ORDER BY sample_at DESC LIMIT 1)p ON true
+        LEFT JOIN LATERAL(SELECT headline,sentiment,url,published_at FROM news WHERE symbol=a.symbol ORDER BY published_at DESC LIMIT 1)n ON true
+        ORDER BY a.nifty50 DESC,a.symbol"""))
+    st.subheader('Latest classified news · all companies')
+    rows=classified(True)
+    if rows: table(rows)
+    else: st.info('No classified news committed yet.')
+    st.subheader('Discovered news · awaiting classification')
+    rows=discovery(True)
+    if rows:
+        st.caption('Unverified-source links are discovery only, not approved news or sentiment. Social sources remain blocked.')
+        table(rows)
+    else: st.caption('No pending discovery records.')
 @st.fragment(run_every='3s')
-def analytics(period):
-    keepalive()
+def analytics(hours):
+    keepalive(); status_line()
     st.subheader(symbol+' · Price and news sentiment')
-    bars=frame(cached("""SELECT bar_end,close,volume,tick_count FROM market_bars WHERE symbol=%s
-        AND bar_end>=now()-(%s * interval '1 hour') ORDER BY bar_end LIMIT 20000""",(symbol,period)))
-    news=frame(cached("""SELECT headline,url,published_at,available_at,score,sentiment FROM news WHERE symbol=%s
-        AND published_at>=now()-(%s * interval '1 hour') ORDER BY published_at LIMIT 500""",(symbol,period)))
-    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.7,.3],vertical_spacing=.09)
-    if not bars.empty:
-        times=pd.to_datetime(bars.bar_end,utc=True).dt.tz_convert(IST)
-        fig.add_trace(go.Scatter(x=times,y=bars.close,name='Market minute close',mode='lines+markers',connectgaps=False),row=1,col=1)
-    if not news.empty:
-        colors=news.sentiment.map({'positive':'#16816b','negative':'#b91c1c','neutral':'#64748b'})
-        fig.add_trace(go.Scatter(x=pd.to_datetime(news.published_at,utc=True).dt.tz_convert(IST),y=news.score,text=news.headline,
-            mode='markers',name='Published news',marker=dict(color=colors,size=9)),row=2,col=1)
-    fig.update_layout(height=500,template='plotly_white',uirevision=symbol+str(period),margin=dict(l=15,r=15,t=20,b=15))
-    fig.update_yaxes(title='Price (INR)',row=1,col=1); fig.update_yaxes(title='Sentiment',range=[-1,1],row=2,col=1)
-    st.plotly_chart(fig,width='stretch')
-    if MODE=='sim': st.caption('Simulated movements and actual news are not evidence of real price impact.')
-    if not news.empty:
-        st.dataframe(news,hide_index=True,width='stretch',column_config={'url':st.column_config.LinkColumn('Article',display_text='Open article')})
-    st.subheader('Finalized 5-minute Gold windows')
-    joined=cached("""SELECT s.window_start,s.window_end,s.close,s.tick_count,s.volume,s.volatility,
-        coalesce(j.news_count,0) AS news_count,j.avg_sentiment,j.price_change_pct FROM gold_stock s LEFT JOIN gold_join j
-        USING(symbol,window_start) WHERE s.symbol=%s ORDER BY s.window_start DESC LIMIT 200""",(symbol,))
-    if joined: st.dataframe(frame(joined),hide_index=True,width='stretch')
-    else: st.info('Watermarked results become available after event-time progress.')
+    stock=frame(cached("""SELECT bar_end,close FROM market_bars WHERE symbol=%s
+        AND bar_end>=now()-(%s*interval '1 hour') ORDER BY bar_end LIMIT 20000""",(symbol,hours)))
+    live=frame(prices())
+    articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,
+        p.close AS preceding_processed_price,p.bar_end AS price_time
+        FROM news n LEFT JOIN LATERAL(SELECT close,bar_end FROM market_bars
+        WHERE symbol=n.symbol AND bar_end<=n.published_at ORDER BY bar_end DESC LIMIT 1)p ON true
+        WHERE n.symbol=%s AND n.published_at>=now()-(%s*interval '1 hour')
+        ORDER BY n.published_at DESC LIMIT 500""",(symbol,hours)))
+    if not stock.empty or not live.empty or not articles.empty:
+        fig=make_subplots(specs=[[{'secondary_y':True}]])
+        if not live.empty: fig.add_trace(go.Scatter(x=live.sample_at,y=live.price,name='Incoming price',mode='lines'),secondary_y=False)
+        if not stock.empty: fig.add_trace(go.Scatter(x=stock.bar_end,y=stock.close,name='Processed minute close',mode='lines'),secondary_y=False)
+        if not articles.empty:
+            colors=articles.sentiment.map({'positive':'#16816b','negative':'#b91c1c','neutral':'#64748b'})
+            fig.add_trace(go.Scatter(x=articles.published_at,y=articles.score,text=articles.headline,mode='markers',name='Classified news',marker=dict(color=colors,size=10)),secondary_y=True)
+        fig.update_yaxes(title='Price (INR)',secondary_y=False); fig.update_yaxes(title='Sentiment',range=[-1,1],secondary_y=True)
+        st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
+    else: st.info('No price or classified news in the selected interval.')
+    st.subheader('Finalized Gold correlation · 5 min / 1 min slide / 10 min watermark')
+    gold=frame(cached("""SELECT s.window_start,s.window_end,s.close,s.tick_count,s.volume,s.volatility,
+        j.news_count,j.avg_sentiment,j.positive_count,j.negative_count,j.neutral_count,j.price_change_pct
+        FROM gold_stock s LEFT JOIN gold_join j USING(symbol,window_start)
+        WHERE s.symbol=%s AND s.window_end>=now()-(%s*interval '1 hour') ORDER BY s.window_start LIMIT 10000""",(symbol,hours)))
+    if not gold.empty:
+        fig=make_subplots(specs=[[{'secondary_y':True}]])
+        fig.add_trace(go.Scatter(x=gold.window_end,y=gold.close,name='Gold close',mode='lines+markers'),secondary_y=False)
+        if gold.avg_sentiment.notna().any():
+            fig.add_trace(go.Scatter(x=gold.window_end,y=gold.avg_sentiment,name='Gold mean sentiment',mode='lines+markers',connectgaps=False),secondary_y=True)
+        else: st.caption('Stock windows finalized, but no qualifying overlapping news windows. Missing sentiment is not neutral.')
+        fig.update_yaxes(title='Gold close (INR)',secondary_y=False); fig.update_yaxes(title='Gold sentiment',range=[-1,1],secondary_y=True)
+        st.plotly_chart(chart_style(fig,300,'gold-'+symbol+str(hours)),width='stretch',key='gold-chart')
+        table(gold.iloc[::-1])
+    else: st.info('No finalized Gold windows for this interval. Gold requires event-time watermark progress.')
+    if MODE=='sim': st.caption('Simulated price and real news correlation is descriptive, not evidence of market impact.')
+    st.subheader('Classified news · sentiment, price and article link')
+    if not articles.empty: table(articles)
+    else: st.info('No classified news in this period. Historical discovery may precede the current price session.')
+    pending=discovery()
+    if pending:
+        st.subheader('Other discovered articles · not classified'); table(pending)
 @st.fragment(run_every='5s')
 def audit():
-    rows=cached("""SELECT stage,count(*) AS batches,round(avg(duration_ms)::numeric,1) AS mean_ms,
+    status_line()
+    r=cached('SELECT run_id FROM pipeline_runs ORDER BY started_at DESC LIMIT 1')
+    if not r: st.info('No run recorded.'); return
+    run=r[0]['run_id']
+    sums=cached("""SELECT coalesce(sum(input_count) FILTER(WHERE stage='bronze_stock'),0) AS bronze_ticks,
+        coalesce(sum(input_count) FILTER(WHERE stage='silver_stock'),0) AS silver_input,
+        coalesce(sum(input_count) FILTER(WHERE stage='silver_news'),0) AS news_input,
+        coalesce(sum((details->>'canonical')::bigint) FILTER(WHERE stage='silver_news'),0) AS canonical,
+        count(*) FILTER(WHERE status='FAILED') AS failed FROM batch_audit WHERE run_id=%s""",(run,))[0]
+    c=st.columns(5)
+    for col,k,label in zip(c,sums,('Bronze tick inputs','Silver tick inputs','Silver news inputs','Canonical news','Failed attempts')): col.metric(label,int(sums[k]))
+    st.caption('Current run inputs; counts may include control records and retries. Producer reporting periods are not processing latency.')
+    st.subheader('Streaming performance · current run')
+    table(cached("""SELECT stage,count(*) AS batches,round(avg(duration_ms)::numeric,1) AS mean_ms,
         round(percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms)::numeric,1) AS p95_ms,
-        round(max(duration_ms)::numeric,1) AS max_ms,
-        count(*) FILTER(WHERE duration_ms>=2000) AS over_2s
-        FROM batch_audit WHERE completed_at>=now()-interval '1 hour' GROUP BY stage ORDER BY stage""")
-    st.subheader('Stage latency · last hour')
-    st.dataframe(frame(rows),hide_index=True,width='stretch')
-    st.subheader('Committed and failed attempts')
-    st.dataframe(frame(cached("""SELECT audit_id,run_id,batch_id,stage,status,input_count,output_count,exact_duplicates,
+        round(max(duration_ms)::numeric,1) AS max_ms,count(*) FILTER(WHERE duration_ms>=2000 AND stage IN ('silver_stock','silver_news_trigger')) AS silver_over_2s,
+        sum(input_count) AS input_records,sum(output_count) AS output_records
+        FROM batch_audit WHERE run_id=%s AND stage NOT LIKE 'producer_%%' GROUP BY stage ORDER BY stage""",(run,)))
+    st.subheader('Pipeline attempts · current run')
+    table(cached("""SELECT audit_id,run_id,query_id,batch_id,stage,status,input_count,output_count,exact_duplicates,
         semantic_duplicates,rejected_count,late_records,watermark_dropped,started_at,completed_at,duration_ms,details
-        FROM batch_audit ORDER BY audit_id DESC LIMIT 200""")),hide_index=True,width='stretch')
+        FROM batch_audit WHERE run_id=%s ORDER BY audit_id DESC LIMIT 300""",(run,)))
 try:
     if page=='Dashboard': overview()
     elif page=='Analytics':
-        period=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True)
-        analytics(period)
+        hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=2)
+        analytics(hours)
     else: audit()
 except Exception as exc:
-    st.error('Data query failed: '+type(exc).__name__)
+    st.error('Data query failed: '+type(exc).__name__+' — see server logs')
+    import logging
+    logging.exception('Dashboard data query')

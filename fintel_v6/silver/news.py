@@ -146,7 +146,7 @@ def prepare(s):
             record('silver_news',qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
             raise
     def launch():
-        return (s.readStream.format('delta').option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','4'))).load(str(DATA/'bronze'/'news'))
+        return (s.readStream.format('delta') .option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','2'))).load(str(DATA/'bronze'/'news'))
             .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
             .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
             .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())

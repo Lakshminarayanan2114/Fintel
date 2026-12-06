@@ -5,7 +5,7 @@ from .db import migrate
 from .nse import refresh
 def main():
     log_setup()
-    for i in range(30):
+    for i in range(120):
         try:
             migrate()
             admin=KafkaAdminClient(bootstrap_servers=BROKER)
@@ -17,7 +17,7 @@ def main():
             refresh()
             return
         except Exception as exc:
-            logging.warning('Infrastructure not ready %s/30: %s',i+1,type(exc).__name__)
+            logging.warning('Infrastructure not ready %s/120: %s',i+1,type(exc).__name__)
             time.sleep(2)
     raise RuntimeError('Kafka/Postgres/registry startup failed')
 if __name__=='__main__': main()

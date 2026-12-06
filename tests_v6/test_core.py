@@ -50,3 +50,13 @@ def test_preview_news_is_source_and_relevance_screened():
     assert not eligible_news(e,['RELIANCE'])
     assert not eligible_news(dict(e,publisher_url='https://reddit.com'),['TCS'])
     assert not eligible_news(dict(e,url='javascript:bad'),['TCS'])
+
+
+def test_news_discovery_policy_and_query():
+    from fintel_v6.common.news import discovery_status,search_phrase
+    e=dict(headline='Reliance Industries announces results',publisher='Example',publisher_url='https://example.com',url='https://news.google.com/rss/articles/x',published_at='2026-12-01T10:00:00+00:00',fetched_at='2026-12-01T10:01:00+00:00')
+    assert search_phrase('Reliance Industries Limited','RELIANCE')=='"Reliance Industries" when:7d'
+    assert discovery_status(e,['Reliance Industries Limited'])=='UNVERIFIED_SOURCE'
+    assert discovery_status(dict(e,publisher_url='https://reuters.com'),['Reliance Industries Limited'])=='TRUSTED_PENDING'
+    assert discovery_status(dict(e,publisher_url='https://reddit.com'),['Reliance Industries Limited']) is None
+    assert discovery_status(e,['TCS']) is None

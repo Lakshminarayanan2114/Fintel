@@ -28,3 +28,7 @@ CREATE TABLE IF NOT EXISTS preview_market_samples(symbol text NOT NULL,sample_at
 CREATE INDEX IF NOT EXISTS preview_market_time ON preview_market_samples(sample_at);
 CREATE TABLE IF NOT EXISTS preview_news(article_id text NOT NULL,symbol text NOT NULL,headline text NOT NULL,publisher text,url text NOT NULL,published_at timestamptz NOT NULL,discovered_at timestamptz NOT NULL,PRIMARY KEY(article_id,symbol));
 CREATE INDEX IF NOT EXISTS preview_news_symbol_time ON preview_news(symbol,published_at DESC);
+
+ALTER TABLE preview_news ADD COLUMN IF NOT EXISTS source_status text NOT NULL DEFAULT 'TRUSTED_PENDING';
+CREATE INDEX IF NOT EXISTS preview_news_pub ON preview_news(published_at DESC);
+CREATE INDEX IF NOT EXISTS audit_run_stage ON batch_audit(run_id,stage,completed_at DESC);

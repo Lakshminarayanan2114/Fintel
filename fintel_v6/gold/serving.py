@@ -4,7 +4,7 @@ supervisor restarts the engine and retries. Gold Delta remains authoritative.
 """
 import logging,time,os
 from datetime import timezone
-from pyspark.sql import functions as F
+from pyspark.sql import functions as F, Row
 from ..common.settings import DATA,now,MODE
 from ..common.db import connect
 from ..common.spark import lineage
@@ -69,12 +69,17 @@ def stock(c,batch):
             [(r.symbol,timestamp(r.last.event_time),timestamp(r.last.event_time),r.last.price) for r in rows])
     return len(rows)
 def news(c,batch):
-    rows=batch.where("outcome='CANONICAL'").collect()
+    return news_rows(c,batch.where("outcome='CANONICAL'").collect())
+def news_rows(c,rows):
     cols=('article_id','symbol','headline','publisher','url','published_at','fetched_at','available_at','sentiment','positive','negative','neutral','score','model','dedup_status')
     vals=[]
     for r in rows:
         d=r.asDict(); d.update(available_at=now(),dedup_status='CANONICAL'); vals.append(tup(d,cols))
-    bulk(c,'news',cols,vals,('article_id','symbol'))
+    # Preserve original availability time when rebuilding this projection.
+    if vals:
+        updates=','.join(k+'=excluded.'+k for k in cols if k not in ('article_id','symbol','available_at'))
+        with c.cursor() as cur:
+            cur.executemany('INSERT INTO news ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT(article_id,symbol) DO UPDATE SET '+updates,vals)
     # Fresh preliminary informational alert, not a trading recommendation.
     with c.cursor() as cur:
         cur.executemany("""INSERT INTO alerts(article_id,symbol,created_at,score,price,price_time,status)
@@ -89,8 +94,40 @@ def gold(c,batch,joined):
     rows=batch.where("symbol <> '__CLOCK__'").collect(); cols=JOIN if joined else STOCK
     bulk(c,'gold_join' if joined else 'gold_stock',cols,[tup(r,cols) for r in rows],('symbol','window_start'))
     return len(rows)
+def combined(s):
+    """Three append-only sources, one Spark collection, idempotent SQL upserts.
+    New checkpoint intentionally replays existing news/Gold snapshots.
+    Stock serving retains its old checkpoint because its counters are additive.
+    """
+    name='serving_news_gold_v2'; qid=lineage(name)
+    sources=[]
+    for kind,path,condition in (
+        ('news',DATA/'silver'/'news',"outcome='CANONICAL'"),
+        ('gold_stock',DATA/'gold'/'stock',"symbol <> '__CLOCK__'"),
+        ('gold_join',DATA/'gold'/'joined',"symbol <> '__CLOCK__'")):
+        d=s.readStream.format('delta').option('maxFilesPerTrigger',32).load(str(path)).where(condition)
+        sources.append(d.withColumn('_kind',F.lit(kind)))
+    union=sources[0].unionByName(sources[1],allowMissingColumns=True).unionByName(sources[2],allowMissingColumns=True)
+    def process(batch,bid):
+        started=now(); perf=time.perf_counter()
+        try:
+            rows=batch.collect()
+            groups={k:[] for k in ('news','gold_stock','gold_join')}
+            for row in rows: groups[row['_kind']].append(row)
+            with connect() as c:
+                lock=c.execute('INSERT INTO serving_commits(query_id,batch_id) VALUES(%s,%s) ON CONFLICT DO NOTHING',(qid,bid))
+                if not lock.rowcount: return
+                news_rows(c,groups['news'])
+                for k,cols in (('gold_stock',STOCK),('gold_join',JOIN)):
+                    bulk(c,k,cols,[tup(r,cols) for r in groups[k]],('symbol','window_start'))
+            for kind,items in groups.items():
+                record('serving_'+kind,qid,bid,started,perf,output_count=len(items),combined_projection=True)
+        except Exception as exc:
+            record(name,qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            raise
+    return (union.writeStream.queryName(name).foreachBatch(process).outputMode('append')
+        .option('checkpointLocation',str(DATA/'checkpoints'/name))
+        .trigger(processingTime=os.getenv('NEWS_GOLD_SERVING_TRIGGER','3')+' seconds').start())
+
 def all_queries(s):
-    return [start(s,'serving_stock',DATA/'silver'/'stock',stock),
-        start(s,'serving_news',DATA/'silver'/'news',news),
-        start(s,'serving_gold_stock',DATA/'gold'/'stock',lambda c,b: gold(c,b,False)),
-        start(s,'serving_gold_join',DATA/'gold'/'joined',lambda c,b: gold(c,b,True))]
+    return [start(s,'serving_stock',DATA/'silver'/'stock',stock),combined(s)]

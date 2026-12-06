@@ -33,6 +33,6 @@ class Progress(StreamingQueryListener):
                 exact_duplicates=duplicate,watermark_dropped=dropped,watermark=p.get('eventTime',{}).get('watermark'),
                 input_rate=p.get('inputRowsPerSecond'),process_rate=p.get('processedRowsPerSecond'),
                 state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
-                within_spec=dur<2000 if name.startswith('silver_') else None)
+                within_spec=dur<2000 if name in ('silver_stock','silver_news_trigger') else None)
         except Exception:
             LOG.exception('Could not record Spark progress')

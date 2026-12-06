@@ -39,11 +39,10 @@ def refresh(force=False):
 def active():
     # Recent user requests outrank the default NIFTY 50 prefetch; existing
     # selected symbols remain active for 30 minutes. No new Spark jobs.
-    return query("""SELECT s.symbol,s.name,s.nifty50,t.requested_at
+    return query("""SELECT s.symbol,s.name,s.nifty50,t.requested_at,t.lease_until
         FROM subscriptions t JOIN securities s USING(symbol)
         WHERE s.listed AND t.active AND (t.pinned OR t.lease_until>now())
-        ORDER BY (t.requested_at>now()-interval '30 minutes' AND NOT t.pinned) DESC,
-        t.requested_at DESC,s.symbol LIMIT %s""",(ACTIVE_LIMIT,))
+        ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT %s""",(max(50,ACTIVE_LIMIT),))
 def subscribe(symbol):
     with connect() as c:
         row=c.execute('SELECT symbol FROM securities WHERE symbol=%s AND listed',(symbol,)).fetchone()
