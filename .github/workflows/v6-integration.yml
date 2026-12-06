@@ -1,0 +1,59 @@
+name: FinTel V6 integration fixture
+on:
+  workflow_dispatch:
+  push:
+    branches: [fintel-v6-codespace]
+    paths:
+      - 'fintel_v6/**'
+      - 'scripts/smoke-v6.py'
+      - '.github/workflows/v6-integration.yml'
+jobs:
+  kafka-spark-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      FINTEL_CI_FIXTURE: 'true'
+      FINTEL_V6_DATA: /tmp/fintel-ci-fixture
+      POSTGRES_DB: fintel_ci
+      POSTGRES_USER: fintel
+      POSTGRES_PASSWORD: fixture_only_password
+      DATABASE_URL: postgresql://fintel:fixture_only_password@127.0.0.1:5432/fintel_ci
+      LIVE_TICK: 'false'
+      SPARK_MASTER: local[4]
+      SPARK_DRIVER_MEMORY: 3g
+      SPARK_SHUFFLE_PARTITIONS: '4'
+      STOCK_MAX_OFFSETS: '20000'
+      NEWS_MAX_OFFSETS: '16'
+      NLP_CPU_THREADS: '1'
+      FINBERT_PANDAS_UDF: 'true'
+      SEMANTIC_ENABLED: 'false'
+      TOKENIZERS_PARALLELISM: 'false'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash scripts/setup-v6.sh
+      - run: docker compose --env-file .env.v6 -f compose.v6.yml -p fintel-ci up -d
+      - run: |
+          source .venv-v6/bin/activate
+          export PYSPARK_PYTHON="$VIRTUAL_ENV/bin/python"
+          export PYSPARK_DRIVER_PYTHON="$VIRTUAL_ENV/bin/python"
+          python scripts/smoke-v6.py
+      - if: always()
+        run: |
+          tail -150 fintel-ci-engine.log || true
+          docker compose --env-file .env.v6 -f compose.v6.yml -p fintel-ci logs --tail 30 || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-engine-log
+          path: fintel-ci-engine.log
+          if-no-files-found: ignore
