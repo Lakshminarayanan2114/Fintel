@@ -168,7 +168,8 @@ def prepare(s, stop=None):
             ages = sorted((committed_at - bronze_times[(r['topic'], r['partition'], r['offset'])]).total_seconds()*1000
                           for r in result if not r.get('control') and (r['topic'], r['partition'], r['offset']) in bronze_times)
             age_stats = dict(bronze_to_silver_max_ms=max(ages),
-                             bronze_to_silver_over_2s=sum(a >= 2000 for a in ages)) if ages else {}
+                             bronze_to_silver_over_2s=sum(a >= 2000 for a in ages),
+                             bronze_to_silver_records=len(ages)) if ages else {}
             record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
                    canonical=sum(r['outcome'] == 'CANONICAL' for r in result),
                    exact_duplicates=sum(r['outcome'] == 'EXACT_DUPLICATE' for r in result),
