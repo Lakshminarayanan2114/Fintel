@@ -17,7 +17,7 @@ WITH bounds AS (
     FROM prices
 ), sentiment AS (
     SELECT count(*) AS articles,avg(n.score) AS mean_sentiment,max(n.available_at) AS news_available_at
-    FROM verified_news n CROSS JOIN bounds w
+    FROM classified_news n CROSS JOIN bounds w
     WHERE n.symbol=%s AND n.published_at>=w.window_end-interval '5 minutes'
       AND n.published_at<w.window_end AND n.published_at<=w.as_of
       AND coalesce(n.verified_at,n.discovered_at)<=w.as_of AND n.processed_at<=w.as_of AND n.available_at<=w.as_of
