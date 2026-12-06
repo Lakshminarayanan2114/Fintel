@@ -12,6 +12,7 @@ from fintel_v6.common.news import relevant,normalized
 from fintel_v6.common.publisher import recent_limit
 from fintel_v6.gold.provisional import current as provisional_window
 from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
+from fintel_v6.audit.log import record
 
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
 st.markdown("""<style>.block-container{padding-top:1.4rem;max-width:1600px}
@@ -65,9 +66,36 @@ if q.strip():
         chosen=st.selectbox('Matching securities',list(labels),format_func=labels.get,index=None,placeholder='Select company')
     else: chosen=None; st.info('No matching listed equity.')
     if chosen and st.session_state.get('activated')!=chosen:
+        started,perf=now(),time.perf_counter()
         subscribe(chosen); st.session_state.symbol=chosen; st.session_state.activated=chosen
+        st.session_state.search_measure=dict(symbol=chosen,started=started,perf=perf,marks={},reported=False)
         st.session_state.last_renew=time.monotonic()
 symbol=st.session_state.symbol
+def search_mark(name,ready):
+    measure=st.session_state.get('search_measure')
+    if ready and measure and measure['symbol']==symbol and name not in measure['marks']:
+        measure['marks'][name]=round((time.perf_counter()-measure['perf'])*1000,1)
+
+def search_report():
+    measure=st.session_state.get('search_measure')
+    if not measure or measure['symbol']!=symbol:
+        return
+    required=('processed_price','price_chart','committed_news','provisional_correlation')
+    pending=[k for k in required if k not in measure['marks']]
+    elapsed=(time.perf_counter()-measure['perf'])*1000
+    if pending:
+        st.caption(f'Search elapsed {elapsed/1000:.1f}s · waiting for '+', '.join(pending))
+    else:
+        complete=max(measure['marks'].values())
+        st.caption(f'Full processed search view: {complete/1000:.3f}s · '+('within 10s' if complete<=10000 else '10s target missed'))
+    if not measure['reported'] and (not pending or elapsed>=10000):
+        complete=max(measure['marks'].values()) if not pending else elapsed
+        record('dynamic_search','browser-search-'+symbol,time.time_ns(),measure['started'],measure['perf'],
+               status='SUCCESS' if not pending and complete<=10000 else 'SLA_MISSED',
+               output_count=len(measure['marks']),component_ms=measure['marks'],pending=pending,
+               complete_view_ms=complete if not pending else None,within_spec=not pending and complete<=10000)
+        measure['reported']=True
+
 def keepalive():
     if time.monotonic()-st.session_state.get('last_renew',-1e9)>120:
         renew(symbol); st.session_state.last_renew=time.monotonic()
@@ -134,6 +162,8 @@ def overview():
         SELECT headline,url,published_at,sentiment,category,timestamp_source,silver_projected_at FROM classified_news
         WHERE symbol=s.symbol AND published_at>=now()-(%s*interval '1 hour') ORDER BY published_at DESC LIMIT 1
     ) n ON true""",(symbol,hours))[0]
+    search_mark('processed_price',quote['processed_time'] is not None and (now()-quote['processed_time']).total_seconds()<=30)
+    search_mark('committed_news',bool(quote['headline'] and quote['silver_projected_at']))
     close=quote['close']
     market_price=quote['price']
     state='Pending'
@@ -191,6 +221,7 @@ def movement():
         SELECT sample_at,event_time,price,false FROM preview_market_samples
         WHERE symbol=%s AND sample_at>=now()-interval '5 minutes'
         ORDER BY sample_at""",(symbol,symbol)))
+    search_mark('price_chart',not samples.empty and bool(samples.processed.any()))
     fig=go.Figure()
     for processed,label,color,dash in ((False,'Producer preview','#64748b','dot'),(True,'Processed price','#2563eb','solid')):
         series=samples[samples.processed==processed] if not samples.empty else samples
@@ -203,6 +234,7 @@ def movement():
 @st.fragment(run_every='1.5s')
 def provisional_correlation():
     result=provisional_window(symbol,now())
+    search_mark('provisional_correlation',bool(result['ticks'] and result['articles'] and result['mean_sentiment'] is not None))
     with st.container():
         st.subheader('Provisional Gold correlation')
         if not result['ticks']:
@@ -214,6 +246,7 @@ def provisional_correlation():
                      if sentiment is not None else 'No eligible classified sentiment')
             st.caption(f"{fmt(result['window_start'])} to {fmt(result['window_end'])} · "
                        f"{result['ticks']} processed ticks · return {move} · {context}")
+    search_report()
 
 @st.fragment(run_every='3s')
 def company_overview():
