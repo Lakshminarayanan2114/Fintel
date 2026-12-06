@@ -123,7 +123,7 @@ def run_source(kind, source, stop):
                     serving.write_samples(cur,samples)
                 return n
             if kind=='news':
-                eligible=[r for r in rows if r['outcome']=='CANONICAL' and r['reason']=='PUBLISHER_VERIFIED']
+                eligible=[r for r in rows if r['outcome']=='CANONICAL' and r['reason'] in ('PUBLISHER_VERIFIED','RSS_REPORTED')]
                 # news_rows supports dicts for upserts; alerts require attributes.
                 from types import SimpleNamespace
                 class NewsRow(SimpleNamespace):
