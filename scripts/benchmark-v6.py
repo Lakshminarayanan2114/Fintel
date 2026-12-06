@@ -2,6 +2,8 @@
 import argparse
 import json
 import sys
+import sqlite3
+from contextlib import closing
 import time
 from pathlib import Path
 
@@ -35,7 +37,13 @@ SELECT stage, status, count(*) AS batches, sum(input_count) AS inputs,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'collect_ms')::double precision) AS collect_p95_ms,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'resolve_ms')::double precision) AS resolve_p95_ms,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'delta_write_ms')::double precision) AS write_p95_ms,
-       percentile_cont(.95) WITHIN GROUP (ORDER BY (details#>>'{spark_phases_ms,addBatch}')::double precision) AS spark_add_batch_p95_ms
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details#>>'{spark_phases_ms,addBatch}')::double precision) AS spark_add_batch_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'trigger_start_gap_ms')::double precision) AS start_gap_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'postgres_ms')::double precision) AS postgres_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'queue_age_ms')::double precision) AS verification_age_p95_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'schedule_p95_ms')::double precision) AS tick_schedule_p95_of_p95_ms,
+       max((details->>'schedule_max_ms')::double precision) AS tick_schedule_max_ms,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'end_to_projection_ms')::double precision) AS gold_projection_p95_ms
 FROM batch_audit
 WHERE run_id=%s AND started_at >= %s AND completed_at <= %s
   AND (status <> 'SUCCESS' OR input_count > 0 OR output_count > 0)
@@ -72,6 +80,22 @@ def silver_source_positions():
     return positions
 
 
+def verification_stats():
+    path=DATA/'news-outbox.sqlite'
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='verification_jobs'").fetchone():
+            return None
+        states=dict(conn.execute('SELECT state,count(*) FROM verification_jobs GROUP BY state'))
+        oldest,retries=conn.execute("""SELECT min(queued) FILTER (WHERE state IN ('READY','VERIFIED')),
+            coalesce(sum(max(attempts-1,0)),0) FROM verification_jobs""").fetchone()
+        reasons=dict(conn.execute("""SELECT error,count(*) FROM verification_jobs WHERE state='TERMINAL'
+            GROUP BY error ORDER BY count(*) DESC LIMIT 12"""))
+        return dict(states=states,oldest_pending_s=max(0,time.time()-oldest) if oldest else None,
+                    retries=retries,terminal_reasons=reasons)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, default=1800)
@@ -97,7 +121,7 @@ def main():
              cpu_pct=psutil.cpu_percent(), memory_bytes=psutil.virtual_memory().used,
              disk_used_bytes=psutil.disk_usage(DATA).used,
              disk_io=disk_io._asdict() if disk_io else None, pressure=pressure(),
-             delta_positions=silver_source_positions())
+             delta_positions=silver_source_positions(), verification=verification_stats())
         if elapsed >= args.seconds or status['status'] != 'RUNNING':
             break
         next_sample = min(next_sample + args.interval, start + args.seconds)

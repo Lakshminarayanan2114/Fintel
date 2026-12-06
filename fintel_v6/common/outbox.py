@@ -16,8 +16,14 @@ class Outbox:
             c.execute('CREATE INDEX IF NOT EXISTS seen_created ON seen(created)')
             c.execute('CREATE TABLE IF NOT EXISTS priority_news(id TEXT PRIMARY KEY, symbol TEXT, body TEXT)')
             c.execute('CREATE INDEX IF NOT EXISTS priority_news_symbol ON priority_news(symbol)')
+            c.execute("""CREATE TABLE IF NOT EXISTS verification_jobs(
+                id TEXT PRIMARY KEY,body TEXT NOT NULL,aliases TEXT NOT NULL,urgent INTEGER NOT NULL,
+                queued REAL NOT NULL,ready REAL NOT NULL,lease REAL NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'READY',
+                result TEXT,error TEXT,completed REAL)""")
+            c.execute('CREATE INDEX IF NOT EXISTS verification_ready ON verification_jobs(state,urgent,ready)')
         return c
-    def put(self,topic,events,urgent=()):
+    def put(self,topic,events,urgent=(),verification=()):
         with self.db() as c:
             priority_rows={}
             for e in events:
@@ -37,6 +43,18 @@ class Outbox:
                 row=priority_rows.get((e['article_id'],e['symbol'],e['fetched_at']))
                 if row:
                     c.execute('INSERT OR IGNORE INTO priority_news VALUES(?,?,?)',row)
+            if verification:
+                c.executemany("""INSERT INTO verification_jobs(id,body,aliases,urgent,queued,ready)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    urgent=max(verification_jobs.urgent,excluded.urgent),
+                    body=CASE WHEN verification_jobs.state='DONE' THEN excluded.body ELSE verification_jobs.body END,
+                    queued=CASE WHEN verification_jobs.state='DONE' THEN excluded.queued ELSE verification_jobs.queued END,
+                    ready=CASE WHEN verification_jobs.state='DONE' THEN excluded.ready ELSE verification_jobs.ready END,
+                    attempts=CASE WHEN verification_jobs.state='DONE' THEN 0 ELSE verification_jobs.attempts END,
+                    state=CASE WHEN verification_jobs.state='DONE' THEN 'READY' ELSE verification_jobs.state END,
+                    result=CASE WHEN verification_jobs.state='DONE' THEN NULL ELSE verification_jobs.result END
+                    WHERE verification_jobs.state IN ('READY','VERIFIED')
+                       OR (verification_jobs.state='DONE' AND verification_jobs.completed<=excluded.queued-1800)""", verification)
             if self.kind=='news':
                 c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
     def priority_batch(self, limit=4):

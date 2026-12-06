@@ -1,6 +1,6 @@
 import logging,signal,threading,subprocess
 from .common.settings import log_setup
-from .common.spark import session
+from .common.spark import session,scheduler_pool
 from .bronze import job as bronze
 from .silver import stock,news
 from .gold import job as gold,serving
@@ -22,11 +22,19 @@ def main():
         LOG.info('PREPARE Silver news before starting streaming jobs')
         start_news=news.prepare(s, stop)
         if stop.is_set(): return
-        for start in (lambda: [bronze.start(s,'stock'),bronze.start(s,'news')],
-                      lambda: stock.start(s),lambda: [start_news()],
-                      lambda: gold.start(s),lambda: serving.all_queries(s)):
+        starters = (
+            ('stock_path',lambda: [bronze.start(s,'stock')]),
+            ('news_path',lambda: [bronze.start(s,'news')]),
+            ('stock_path',lambda: stock.start(s)),
+            ('news_path',lambda: [start_news()]),
+            ('background',lambda: gold.start(s)),
+            ('stock_path',lambda: [serving.start_stock(s)]),
+            ('background',lambda: [serving.combined(s)]),
+        )
+        for pool,start in starters:
             if stop.is_set(): return
-            queries.extend(start())
+            with scheduler_pool(s,pool):
+                queries.extend(start())
         LOG.info('=========== ALL %d STREAMING QUERIES STARTED ===========',len(queries))
         while not stop.wait(1):
             for q in queries:

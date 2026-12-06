@@ -149,3 +149,58 @@ The isolated Kafka integration preserved a raw pending delivery before verified 
 The private simulation reopened all ten queries on the original checkpoints and served HTTP health from loopback. Chromium opened the DMART latest, recent, historical and pending sections. SQL recorded eight DMART discoveries and zero verified DMART items in that run. Two sampled Kalkine RSS links exposed no public publisher destination. The direct URL result above is a separate isolated test.
 
 The short runtime sample from 16:03:36 to 16:05:36 IST included the news worker reload. Stock and news full-trigger P95 were 32.26 s over four nonempty stock triggers and 27.16 s over five nonempty news triggers. The sample recorded 305 pending publication verification attempts and zero verified results. Publisher-attempt P95 was 1.52 s. It measures startup and pending work, so it gives no evidence of a ten-second classified-news result or a two-second Silver result. The prior 30-minute results remain the sustained baseline. Updated raw evidence is in `~/fintel-logs/v6-news-freshness-20261206/`.
+
+## Final stock writer experiment · 6 December 2026
+
+The isolated comparison used all 50 Nifty symbols, the same deterministic 100 ms GBM readings, 270,000 ticks to warm Spark's state, and identical arrivals thereafter. Each measured batch carried 5,000 ticks and one duplicate. Both runs kept the existing PySpark parser, validation, watermark and stateful event-ID deduplication. The first measured batch exercised startup and, for Arrow, an injected failure immediately after the durable Delta commit. The table uses the 11 subsequent nonempty triggers in each mode.
+
+| Stock sink | Full-trigger P50 | P95 | Max | Spark addBatch P95 |
+|---|---:|---:|---:|---:|
+| Native Spark Delta | 1.437 s | 2.185 s | 2.658 s | 1.956 s |
+| Arrow and delta-rs | 0.744 s | 0.886 s | 0.889 s | 0.637 s |
+
+The Arrow callback fully consumes the stateful Spark batch. It uses the existing query UUID and batch ID as the Delta application transaction, so a restart can rebuild Spark state without appending the same batch to Delta twice. The fixture reopened the native sink after the Arrow run with the same checkpoint and verified the resulting stock count and transaction version. The production Arrow profile uses Delta file and byte admission limits to bound driver collection during recovery. It leaves the reject stream, Brownian producer, serving and Gold query semantics intact. The comparison measured the stock writer in isolation. The full-pipeline timings below include shared Spark scheduling, Kafka, PostgreSQL and dashboard work.
+
+Both 150-second whole-pipeline comparisons covered 50/50 Nifty names. They used the same Spark slots, checkpoints, 100 ms producer profile and provider settings. News arrival timing and startup recovery varied. The admitted rows in a window can include records generated before its start.
+
+| 150-second comparison | Stock P95 | Stock addBatch P95 | News P95 | Newest processed price age P95 |
+|---|---:|---:|---:|---:|
+| Native stock sink | 15.05 s | 11.13 s | 5.35 s | 50.33 s |
+| Arrow stock sink | 12.18 s | 6.64 s | 6.39 s | 36.86 s |
+
+The Arrow stock callback spent 4.88 s P95 collecting Spark results and 1.61 s P95 writing Delta. The trigger still includes source-offset, state and checkpoint work. Both profiles finished the short comparison with zero sampled Kafka lag on both topics. In its final 150-second window, Arrow processed 74,322 input rows and committed 74,322 stock-ledger rows, including control records.
+
+### Browser and Gold replay
+
+Private Chromium measured each search from Enter. RELIANCE was the default symbol and was already selected when timing began. No chart disappearance or page error was sampled.
+
+| Browser case | First new producer preview | First new processed quote | Eligible verified headline | Preview gap P50 / P95 |
+|---|---:|---:|---:|---:|
+| RELIANCE, already selected | 2.64 s | 29.22 s | Already visible | 1.45 / 2.50 s |
+| BRITANNIA, uncached | 8.66 s | 29.56 s | None observed | 1.21 / 2.03 s |
+| ITC, selected by search | 8.49 s | 22.91 s | 7.09 s, previously verified | 1.25 / 1.61 s |
+
+RELIANCE and BRITANNIA PostgreSQL quotes matched exact Silver event IDs and prices. The cold processed-price target was missed. ITC measured retrieval of an available verified classification. No browser sample established the time to discover and classify a new external article.
+
+The isolated accelerated replay ran with both Arrow writers and actual ProsusAI FinBERT. The article became query-eligible in PostgreSQL 0.207 s after verification, and a separate provisional SQL sample returned in 3.62 ms. The replay asserted stock movement without news, provisional sentiment before finalization, and no look-ahead. After advancing both replay clocks, five matched five-minute windows at one-minute slides reached Gold Delta in 19.49 s wall time and PostgreSQL in 20.58 s. Each contained ten ticks and one four-minute-late article. Restart and duplicate replay preserved those counts. The fixture kept the ten-minute watermark and used an accelerated event clock.
+
+Under full load, 120 live provisional SQL reads for RELIANCE took 62 ms median and 107 ms P95. The newest processed bar in those reads was 35.11 s old at median and 44.57 s at P95. Each read contained processed ticks. None had eligible in-window news, so the sustained simulation did not establish a live eligible-news-to-correlation latency.
+
+### Warmed 30-minute acceptance run
+
+The selected four-core Arrow profile ran continuously from 19:05:10 to 19:35:10 IST. The 61 interval samples retained processed prices for 50/50 Nifty equities. Rates below divide rows from fully observed batches by 1,800 seconds, so stage counts have different commit boundaries.
+
+| Stage | Nonempty batches | P50 | P95 | P99 | Max | ≥2 s | Input/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Bronze stock full trigger | 267 | 6.23 s | 11.79 s | 15.03 s | 20.15 s | 267 | 527.38 |
+| Silver stock full trigger | 218 | 7.66 s | 11.50 s | 13.97 s | 14.91 s | 218 | 530.30 |
+| Silver news full trigger | 195 | 4.24 s | 6.33 s | 7.99 s | 8.80 s | 195 | 5.71 |
+| Silver stock Arrow callback | 218 | 3.14 s | 5.57 s | 6.31 s | 7.37 s | 202 | — |
+| Silver news callback | 196 | 1.05 s | 1.88 s | 2.37 s | 3.23 s | 8 | 5.71 |
+| Committed-Silver quote projection | 218 | 0.51 s | 1.12 s | 1.84 s | 2.49 s | 1 | — |
+
+Newest processed Nifty price age was 20.65 / 31.27 / 41.84 / 44.40 s at P50/P95/P99/max. All 50 prices were under 30 seconds old in 54 of 61 samples. The clock generated 529.71 ticks/s across Nifty and leased equities at the 100 ms nominal cadence. Its P95 of per-batch P95 scheduling delay was 144 ms, with a 783 ms maximum. Finalized stock-only windows reached PostgreSQL 673.50 s after window end at P95, inclusive of watermark progression. The isolated replay above established the actual joined result.
+
+Stock Kafka lag was zero at each sample. News lag peaked at 1,700 and ended at zero. The largest sampled Bronze-to-Silver commit gaps were three stock versions and one news version. Ready or verified-but-unprocessed publisher work was zero in each sampled point. The cumulative terminal Google News links without a public publisher target rose from 643 to 654. The cumulative retry count rose from 35 to 36. Those terminal links stayed outside verified news.
+
+Host CPU was 99.8% median and 100% peak. Spark used 2.58 cores in a 30-second process sample. Host RAM used was 8.71 GiB median and 8.93 GiB peak. Filesystem usage grew from 21.83 to 22.60 GiB. The P95 Arrow commit itself was 1.59 s. Spark collection, the Bronze write and trigger overhead remain material on this fixed host. The observed full-trigger and processed freshness targets remain open.

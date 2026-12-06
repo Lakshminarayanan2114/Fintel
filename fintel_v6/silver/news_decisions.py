@@ -1,6 +1,10 @@
 """Share durable news decisions between search serving and the Bronze replay."""
 import hashlib
 import os
+import re
+import time
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from datetime import timedelta
 
 from psycopg.types.json import Jsonb
@@ -42,6 +46,17 @@ def validate(event, aliases):
     return row
 
 
+def exact_keys(row):
+    text=unicodedata.normalize('NFKC',row['text']).casefold()
+    title=' '.join(re.findall(r"[+−-]?\d+(?:[.,]\d+)*%?|[^\W\d_]+",text))
+    url=urlsplit(row['url'])
+    args=sorted((key,value) for key,value in parse_qsl(url.query,keep_blank_values=True)
+                if not key.lower().startswith('utm_') and key.lower() not in {'fbclid','gclid'})
+    canonical=urlunsplit((url.scheme.lower(),url.netloc.lower(),url.path.rstrip('/') or '/',urlencode(args),''))
+    values=(('title',title),('url',canonical),('id',row['article_id']))
+    return tuple(kind+':'+hashlib.sha256(value.encode()).hexdigest() for kind,value in values if value)
+
+
 def persist_publication(c, row):
     c.execute("""INSERT INTO news_publications
         (symbol,article_id,original_url,rss_published_at,publisher_published_at,publisher_modified_at,
@@ -58,7 +73,8 @@ def persist_publication(c, row):
 class Decisions:
     def __init__(self):
         self.index = SemanticIndex()
-        self.index.warm()
+        if self.index.enabled:
+            self.index.warm()
         finbert(['Financial market warmup'])
 
     def seed(self, rows):
@@ -77,10 +93,30 @@ class Decisions:
              row['published_at'], row['fetched_at'], row['text'], row.get('embedding'),
              Jsonb(prediction) if prediction else None, row.get('model')))
 
-    def resolve(self, c, symbol, rows):
+    def resolve(self, c, symbol, rows, timings=None):
         if not rows:
             return []
         c.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', ('fintel-news:' + symbol,))
+        keyed = [(row, exact_keys(row)) for row in rows]
+        keys = list({key for _, aliases in keyed for key in aliases})
+        fingerprints = list({row['content_hash'] for row in rows})
+        known = {r['key']: r['content_hash'] for r in c.execute("""
+            SELECT key,content_hash FROM news_exact_keys WHERE symbol=%s AND key=ANY(%s)
+            UNION ALL
+            SELECT 'content:' || content_hash,content_hash FROM news_decisions
+            WHERE symbol=%s AND content_hash=ANY(%s)""", (symbol,keys,symbol,fingerprints))}
+        new_keys = {}
+        for row, aliases in keyed:
+            digest = row['content_hash']
+            # Reopening an existing decision preserves its Kafka replay ownership.
+            # For new content prefer article identity, then URL, then headline.
+            match = known.get('content:'+digest) or next(
+                (known[alias] for alias in reversed(aliases) if alias in known), digest)
+            row['content_hash'] = match
+            for alias in aliases:
+                if alias not in known:
+                    known[alias] = match
+                    new_keys[alias] = match
         decisions = {r['content_hash']: r for r in c.execute(
             'SELECT * FROM news_decisions WHERE symbol=%s AND content_hash=ANY(%s)',
             (symbol, list({r['content_hash'] for r in rows})))}
@@ -90,10 +126,14 @@ class Decisions:
                 fresh.setdefault(row['content_hash'], row)
 
         if fresh:
-            self.classify_new(c, symbol, list(fresh.values()))
+            self.classify_new(c, symbol, list(fresh.values()), timings)
             decisions.update({r['content_hash']: r for r in c.execute(
                 'SELECT * FROM news_decisions WHERE symbol=%s AND content_hash=ANY(%s)', (symbol, list(fresh)))})
 
+        if new_keys:
+            with c.cursor() as cursor:
+                cursor.executemany('INSERT INTO news_exact_keys VALUES (%s,%s,%s) ON CONFLICT DO NOTHING',
+                                   [(symbol,key,digest) for key,digest in new_keys.items()])
         result = []
         for row in rows:
             decision = decisions[row['content_hash']]
@@ -121,10 +161,15 @@ class Decisions:
             result.append(row)
         return result
 
-    def classify_new(self, c, symbol, rows):
+    def classify_new(self, c, symbol, rows, timings=None):
         canonical = []
         duplicates = []
-        vectors = self.index.embed([r['text'] for r in rows])
+        vectors = None
+        if self.index.enabled:
+            started = time.perf_counter()
+            vectors = self.index.embed([r['text'] for r in rows])
+            if timings is not None:
+                timings['embedding_ms'] += (time.perf_counter()-started)*1000
         if vectors is not None:
             start = min(r['published_at'] for r in rows)
             end = max(r['published_at'] for r in rows)
@@ -151,7 +196,11 @@ class Decisions:
         else:
             canonical = rows
         if canonical:
-            for row, prediction in zip(canonical, finbert([r['text'] for r in canonical])):
+            started=time.perf_counter()
+            predictions=finbert([r['text'] for r in canonical])
+            if timings is not None:
+                timings['finbert_ms'] += (time.perf_counter()-started)*1000
+            for row, prediction in zip(canonical, predictions):
                 row.update(prediction, model=os.getenv('FINBERT_PATH', 'ProsusAI/finbert'))
                 self.insert(c, row, row['article_id'], True)
         for row, canonical_id in duplicates:

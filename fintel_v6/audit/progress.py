@@ -22,6 +22,8 @@ def kafka_backlog(sources):
     return sum(lag) if lag else None
 
 class Progress(StreamingQueryListener):
+    def __init__(self):
+        self.previous_start = {}
     def onQueryStarted(self,event):
         LOG.info('QUERY START %s %s',event.name,event.id)
     def onQueryIdle(self,event): pass
@@ -32,7 +34,11 @@ class Progress(StreamingQueryListener):
             p=json.loads(event.progress.json)
             name=p.get('name') or 'stream'
             # foreachBatch stages already emit durable commit/failure audit.
-            if name.startswith('serving_'): return
+            if name.startswith('serving_') and name != 'serving_stock': return
+            if name=='serving_stock': name='serving_stock_trigger'
+            start=datetime.fromisoformat(p['timestamp'].replace('Z','+00:00'))
+            prior=self.previous_start.get(p['id'])
+            self.previous_start[p['id']]=start
             count=p.get('numInputRows',0); dur=p.get('durationMs',{}).get('triggerExecution',0)
             if not count and not p.get('stateOperators'): return
             if name=='silver_news':
@@ -41,7 +47,6 @@ class Progress(StreamingQueryListener):
             sink=p.get('sink',{}).get('numOutputRows')
             dropped=sum(x.get('numRowsDroppedByWatermark',0) for x in state)
             duplicate=sum(x.get('customMetrics',{}).get('numDroppedDuplicateRows',0) for x in state)
-            start=datetime.fromisoformat(p['timestamp'].replace('Z','+00:00'))
             record(name,p['id'],p['batchId'],start,time.perf_counter()-dur/1000,
                 input_count=count,output_count=sink if sink is not None and sink>=0 else None,
                 exact_duplicates=duplicate,watermark_dropped=dropped,watermark=p.get('eventTime',{}).get('watermark'),
@@ -49,6 +54,7 @@ class Progress(StreamingQueryListener):
                 kafka_backlog=kafka_backlog(p.get('sources',[])),
                 state_rows=sum(x.get('numRowsTotal',0) for x in state),spark_duration_ms=dur,
                 spark_phases_ms=p.get('durationMs',{}),
+                trigger_start_gap_ms=(start-prior).total_seconds()*1000 if prior else None,
                 within_spec=dur<2000 if name in ('silver_stock','silver_news_trigger') else None)
         except Exception:
             LOG.exception('Could not record Spark progress')

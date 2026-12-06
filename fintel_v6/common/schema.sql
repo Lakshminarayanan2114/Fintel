@@ -62,3 +62,8 @@ CREATE TABLE IF NOT EXISTS news_verification_epoch(
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), started_at timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO news_verification_epoch(singleton) VALUES (true) ON CONFLICT DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS news_exact_keys(
+    symbol text NOT NULL, key text NOT NULL, content_hash text NOT NULL,
+    PRIMARY KEY(symbol,key)
+);

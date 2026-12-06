@@ -62,7 +62,7 @@ def robots(domain, cache_period):
         return parser
 
 
-def fetch_page(url):
+def fetch_document(url, feed=False):
     deadline = time.monotonic() + 5
     with requests.Session() as session:
         for _ in range(4):
@@ -84,7 +84,10 @@ def fetch_page(url):
                     url = urljoin(url, response.headers['Location'])
                     continue
                 response.raise_for_status()
-                if 'html' not in response.headers.get('Content-Type', '').lower():
+                content_type = response.headers.get('Content-Type', '').lower()
+                if feed and not approved(url):
+                    raise ValueError('feed redirect outside publisher policy')
+                if not feed and 'html' not in content_type:
                     raise ValueError('original publisher page unavailable')
                 chunks = bytearray()
                 for chunk in response.iter_content(16384):
@@ -103,6 +106,10 @@ def fetch_page(url):
                     raise ValueError('Google News link has no public publisher target')
                 url = urljoin(url,target)
     raise ValueError('publisher redirect limit')
+
+
+def fetch_page(url):
+    return fetch_document(url)
 
 
 class Metadata(HTMLParser):
@@ -248,10 +255,7 @@ def recent_limit(at):
 
 @lru_cache(maxsize=1024)
 def page_evidence(url, aliases, cache_period):
-    try:
-        return read_evidence(url, aliases, fetch_page)
-    except (ValueError, OSError, requests.RequestException):
-        return None
+    return read_evidence(url, aliases, fetch_page)
 
 
 def read_evidence(url, aliases, load):
@@ -265,8 +269,6 @@ def read_evidence(url, aliases, load):
 def verify(event, aliases, load=None):
     url = event.get('original_url') or event['url']
     evidence = (page_evidence(url, tuple(aliases), int(time.monotonic()//180)) if load is None else read_evidence(url, aliases, load))
-    if evidence is None:
-        raise ValueError('publisher verification pending')
     original, title, published, modified = evidence
     verified = now()
     if published is None or published > verified:

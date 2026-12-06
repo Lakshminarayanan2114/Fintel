@@ -10,7 +10,7 @@ def financial_signature(text):
             bool(re.search(r'\b(not|no|never|denies|denied|cancelled|canceled|rejects|cuts|falls|declines)\b',text,re.I)))
 class SemanticIndex:
     def __init__(self):
-        self.enabled=flag('SEMANTIC_ENABLED',True)
+        self.enabled=flag('SEMANTIC_ENABLED',False)
         self.rows=defaultdict(list); self.indices={}; self.model=None
         self.limit=int(os.getenv('SEMANTIC_MAX_VECTORS','50000'))
         self.hours=int(os.getenv('SEMANTIC_HOURS','48'))

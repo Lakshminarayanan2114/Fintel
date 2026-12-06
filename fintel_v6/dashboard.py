@@ -10,6 +10,7 @@ import streamlit as st
 from fintel_v6.common.db import query
 from fintel_v6.common.nse import subscribe,renew
 from fintel_v6.common.publisher import recent_limit
+from fintel_v6.gold.provisional import current as provisional_window
 from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
 
 st.set_page_config(page_title='FinTel | Market intelligence',layout='wide')
@@ -165,14 +166,40 @@ def overview():
         </section>
     """)
 
+@st.fragment(run_every='1.25s')
+def movement():
+    samples=frame(query("""SELECT sample_at,event_time,price,true AS processed FROM market_samples
+        WHERE symbol=%s AND sample_at>=now()-interval '5 minutes'
+        UNION ALL
+        SELECT sample_at,event_time,price,false FROM preview_market_samples
+        WHERE symbol=%s AND sample_at>=now()-interval '5 minutes'
+        ORDER BY sample_at""",(symbol,symbol)))
+    fig=go.Figure()
+    for processed,label,color,dash in ((False,'Producer preview','#64748b','dot'),(True,'Processed price','#2563eb','solid')):
+        series=samples[samples.processed==processed] if not samples.empty else samples
+        fig.add_trace(go.Scatter(x=series.get('event_time',[]),y=series.get('price',[]),name=label,
+                                mode='lines+markers',line=dict(color=color,dash=dash),marker=dict(size=3)))
+    fig.update_yaxes(tickformat='.4f')
+    st.plotly_chart(chart_style(fig,250,'selected-movement-'+symbol),width='stretch',key='selected-movement-'+symbol)
+
+@st.fragment(run_every='1.5s')
+def provisional_correlation():
+    result=provisional_window(symbol,now())
+    with st.container():
+        st.subheader('Provisional Gold correlation')
+        if not result['ticks']:
+            st.caption('Waiting for processed stock ticks in the open window.')
+        else:
+            move=f"{result['return_pct']:+.3f}%" if result['return_pct'] is not None else '—'
+            sentiment=result['mean_sentiment']
+            context=(f"{result['articles']} verified articles · mean sentiment {sentiment:+.3f}"
+                     if sentiment is not None else 'No eligible verified sentiment')
+            st.caption(f"{fmt(result['window_start'])} to {fmt(result['window_end'])} · "
+                       f"{result['ticks']} processed ticks · return {move} · {context}")
+
 @st.fragment(run_every='8s')
 def company_overview():
     status_line()
-    processed=frame(processed_prices())
-    if not processed.empty:
-        fig=go.Figure(go.Scatter(x=processed.sample_at,y=processed.price,name='Processed price',mode='lines+markers'))
-        fig.update_yaxes(tickformat='.4f')
-        st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
     st.subheader('Recent verified news')
     selected_news=classified()
     if selected_news:
@@ -255,7 +282,7 @@ def analytics(hours):
         fig.update_yaxes(title='Sentiment',range=[-1,1],visible=not articles.empty,secondary_y=True)
         st.plotly_chart(chart_style(fig,360,symbol+str(hours)),width='stretch',key='price-news')
     else: st.info('No price or classified news in the selected interval.')
-    st.subheader('Finalized Gold correlation · 5 min / 1 min slide / 10 min watermark')
+    st.subheader('Finalized Gold retrospective correlation · 5 min / 1 min slide / 10 min watermark')
     gold=frame(cached("""SELECT s.window_start,s.window_end,s.open,s.high,s.low,s.close,s.tick_count,s.volume,s.volatility,
         j.news_count,j.avg_sentiment,j.positive_count,j.negative_count,j.neutral_count,100*(s.close/nullif(s.open,0)-1) AS price_change_pct
         FROM gold_stock s LEFT JOIN gold_join j ON j.symbol=s.symbol AND j.window_start=s.window_start
@@ -318,6 +345,8 @@ try:
     if dashboard_tab.open:
         with dashboard_tab:
             overview()
+            movement()
+            provisional_correlation()
             company_overview()
     elif analytics_tab.open:
         with analytics_tab:

@@ -13,8 +13,8 @@ from pyspark.sql import functions as F, types as T
 from ..audit.log import record
 from ..common.db import connect, query
 from ..common.outbox import Outbox
-from ..common.settings import DATA, SILVER_LIMIT_MS, now
-from ..common.spark import ensure, lineage
+from ..common.settings import DATA, SILVER_LIMIT_MS, now, flag
+from ..common.spark import append_arrow_transaction, ensure, lineage
 from ..gold.serving import news_rows
 from .news_decisions import Decisions, validate
 
@@ -71,6 +71,31 @@ def priority_loop(decisions, stop):
             stop.wait(2)
 
 
+def ledger_writer(spark, path, query_id):
+    if flag('V6_DELTA_RS_NEWS'):
+        import pyarrow as arrow
+        from deltalake import DeltaTable
+        from pyspark.sql.pandas.types import to_arrow_schema
+
+        table=DeltaTable(str(path))
+        schema=to_arrow_schema(SCHEMA)
+
+        def write(rows, batch_id):
+            append_arrow_transaction(table, arrow.Table.from_pylist(rows, schema=schema), query_id, batch_id)
+
+        return write,table.transaction_version(query_id)
+
+    def write(rows, batch_id):
+        # Explicit object columns preserve nullable vectors and integer offsets.
+        columns=SCHEMA.fieldNames()
+        frame=pd.DataFrame([[row.get(name) for name in columns] for row in rows],
+                           columns=columns,dtype=object)
+        (spark.createDataFrame(frame,SCHEMA).coalesce(1).write.format('delta').mode('append')
+         .option('txnAppId',query_id).option('txnVersion',batch_id).save(str(path)))
+
+    return write,None
+
+
 def prepare(s, stop=None):
     path = DATA / 'silver' / 'news'
     ensure(s, path, SCHEMA)
@@ -92,7 +117,9 @@ def prepare(s, stop=None):
         ])
         with connect() as c:
             c.execute('INSERT INTO news_decision_seeds VALUES (%s) ON CONFLICT DO NOTHING', (qid,))
-    committed = ledger.where(F.col('query_id') == qid).agg(F.max('batch_id')).first()[0]
+    write_ledger, committed = ledger_writer(s,path,qid)
+    if committed is None:
+        committed = ledger.where(F.col('query_id') == qid).agg(F.max('batch_id')).first()[0]
     last_committed = -1 if committed is None else committed
     if stop is not None:
         threading.Thread(target=priority_loop, args=(decisions, stop), name='priority-news', daemon=True).start()
@@ -120,23 +147,17 @@ def prepare(s, stop=None):
                 return
             collected = time.perf_counter()
             groups, result = validated(events)
+            model_timings = dict(embedding_ms=0.,finbert_ms=0.)
             for symbol, rows in groups.items():
                 # Release the per-company lock between bounded inference batches.
                 for i in range(0, len(rows), 8):
                     with connect() as c:
-                        result.extend(decisions.resolve(c, symbol, rows[i:i+8]))
+                        result.extend(decisions.resolve(c, symbol, rows[i:i+8], model_timings))
             resolved = time.perf_counter()
             finished = now()
             for row in result:
                 row['silver_processed_at'] = finished
-            # The Arrow path keeps this small, driver-side ledger out of a
-            # Python worker when Spark materializes the Delta write.
-            columns = SCHEMA.fieldNames()
-            # Preserve None for empty vector fields and exact integer offsets.
-            frame = pd.DataFrame([[row.get(name) for name in columns] for row in result],
-                                 columns=columns, dtype=object)
-            (s.createDataFrame(frame, SCHEMA).coalesce(1).write.format('delta').mode('append')
-             .option('txnAppId', qid).option('txnVersion', bid).save(str(path)))
+            write_ledger(result,bid)
             last_committed = bid
             record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
                    canonical=sum(r['outcome'] == 'CANONICAL' for r in result),
@@ -147,7 +168,8 @@ def prepare(s, stop=None):
                 resolve_ms=round((resolved-collected)*1000,1),
                 delta_write_ms=round((time.perf_counter()-resolved)*1000,1),
                    semantic_enabled=decisions.index.enabled, spec_limit_ms=SILVER_LIMIT_MS,
-                   within_spec=(time.perf_counter()-perf)*1000 < SILVER_LIMIT_MS)
+                   ledger_writer='delta-rs' if flag('V6_DELTA_RS_NEWS') else 'spark',
+                   within_spec=(time.perf_counter()-perf)*1000 < SILVER_LIMIT_MS, **model_timings)
         except Exception as exc:
             record('silver_news', qid, bid, started, perf, status='FAILED', error=type(exc).__name__)
             raise

@@ -19,7 +19,6 @@ def news_windows(stream):
     d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND reason='PUBLISHER_VERIFIED' AND NOT historical)")
     return (d.withWatermark('published_at','10 minutes')
         .withColumn('w',F.window('published_at','5 minutes','1 minute'))
-        .where("outcome='CLOCK' OR greatest(fetched_at,silver_processed_at) <= w.end")
         .groupBy('symbol','w')
         .agg(F.count('score').alias('news_count'),F.avg('score').alias('avg_sentiment'),
              *[F.sum(F.when(F.col('sentiment')==label,1).otherwise(0)).cast('long').alias(label+'_count') for label in ('positive','negative','neutral')])
