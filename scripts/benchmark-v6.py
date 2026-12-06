@@ -16,6 +16,8 @@ from fintel_v6.common.settings import DATA, IST, MODE, now
 FRESHNESS = """
 SELECT count(*) AS registered, count(m.event_time) AS with_price,
        count(*) FILTER (WHERE m.event_time >= now()-interval '30 seconds') AS fresh,
+       count(*) FILTER (WHERE m.event_time >= now()-interval '2 seconds') AS fresh_under_2s,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY extract(epoch FROM now()-m.event_time)) AS symbol_price_age_p95_s,
        extract(epoch FROM now()-max(m.event_time)) AS newest_age_s,
        extract(epoch FROM now()-min(m.event_time)) AS oldest_age_s
 FROM securities s LEFT JOIN latest_market m USING(symbol)
@@ -34,6 +36,11 @@ SELECT stage, status, count(*) AS batches, sum(input_count) AS inputs,
        percentile_cont(.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms,
        percentile_cont(.99) WITHIN GROUP (ORDER BY duration_ms) AS p99_ms,
        max(duration_ms) AS max_ms, count(*) FILTER (WHERE duration_ms >= 2000) AS over_2s,
+       sum((details->>'canonical')::bigint) AS canonical_news,
+       max((details->>'bronze_to_silver_max_ms')::double precision) AS bronze_to_silver_max_ms,
+       sum((details->>'bronze_to_silver_over_2s')::bigint) AS bronze_to_silver_over_2s,
+       sum((details->>'bronze_to_silver_records')::bigint) AS bronze_to_silver_records,
+       percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'bronze_to_silver_batch_p95_ms')::double precision) AS record_batch_p95_of_p95_ms,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'collect_ms')::double precision) AS collect_p95_ms,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'resolve_ms')::double precision) AS resolve_p95_ms,
        percentile_cont(.95) WITHIN GROUP (ORDER BY (details->>'delta_write_ms')::double precision) AS write_p95_ms,
@@ -100,6 +107,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, default=1800)
     parser.add_argument('--interval', type=int, default=30)
+    parser.add_argument('--require-sla', action='store_true', help='Exit nonzero unless observed full triggers and commit ages meet the strict two-second target')
     args = parser.parse_args()
     if MODE != 'sim' or min(args.seconds, args.interval) <= 0:
         parser.error('Use simulation mode and positive durations')
@@ -111,13 +119,16 @@ def main():
     start = time.monotonic()
     next_sample = start
     psutil.cpu_percent()
+    freshness_samples = []
     while True:
         sampled_at = now()
         elapsed = time.monotonic() - start
         [status] = query('SELECT status FROM pipeline_runs WHERE run_id=%s', (run_id,))
         disk_io = psutil.disk_io_counters()
+        freshness = query(FRESHNESS)[0]
+        freshness_samples.append(freshness)
         emit(sample_at=sampled_at.astimezone(IST), elapsed_s=round(elapsed, 2), run_id=run_id,
-             status=status['status'], nifty=query(FRESHNESS)[0], backlog=query(BACKLOG, (run_id,)),
+             status=status['status'], nifty=freshness, backlog=query(BACKLOG, (run_id,)),
              cpu_pct=psutil.cpu_percent(), memory_bytes=psutil.virtual_memory().used,
              disk_used_bytes=psutil.disk_usage(DATA).used,
              disk_io=disk_io._asdict() if disk_io else None, pressure=pressure(),
@@ -126,10 +137,31 @@ def main():
             break
         next_sample = min(next_sample + args.interval, start + args.seconds)
         time.sleep(max(0, next_sample - time.monotonic()))
+    stages = query(SUMMARY, (max(elapsed, .001), run_id, started_at, sampled_at))
+    successful = {row['stage']:row for row in stages if row['status']=='SUCCESS'}
+    stock = successful.get('silver_stock', {})
+    news = successful.get('silver_news_trigger', {})
+    stock_commit = successful.get('silver_stock_arrow', {})
+    news_commit = successful.get('silver_news', {})
+    def trigger_ok(row):
+        return row.get('batches',0)>=10 and row.get('over_2s')==0
+    def age_ok(row):
+        return (row.get('bronze_to_silver_records') or 0)>0 and row.get('bronze_to_silver_over_2s')==0
+    gates = dict(
+        stock_triggers_under_2s=trigger_ok(stock),
+        news_triggers_under_2s=trigger_ok(news),
+        stock_commit_age_under_2s=age_ok(stock_commit),
+        news_commit_age_under_2s=age_ok(news_commit),
+        actual_canonical_news_observed=(news_commit.get('canonical_news') or 0)>0,
+        stock_throughput_500_per_second=(stock.get('inputs_per_second') or 0)>=500,
+        nifty_50_processed_under_2s=all(x['registered']==50 and x['fresh_under_2s']==50 for x in freshness_samples),
+        no_failed_silver_batches=not any(r['stage'].startswith('silver_') and r['status']=='FAILED' for r in stages),
+        run_remained_running=status['status']=='RUNNING')
     emit(run_id=run_id, start_at=started_at.astimezone(IST), end_at=sampled_at.astimezone(IST),
-         elapsed_s=round(elapsed, 2),
-         stages=query(SUMMARY, (max(elapsed, .001), run_id, started_at, sampled_at)))
-    return int(status['status'] != 'RUNNING')
+         elapsed_s=round(elapsed, 2), stages=stages, observed_sla_gates=gates,
+         observed_sla_pass=all(gates.values()),
+         note='Observed gates only; canonical articles can reuse priority decisions. Full acceptance still requires actual inference, reconciliation, lag, replay and browser tests.')
+    return int(status['status'] != 'RUNNING' or (args.require_sla and not all(gates.values())))
 
 
 if __name__ == '__main__':
