@@ -43,11 +43,16 @@ def run(kind,stop):
         if flag('V6_RSS_DIRECT'):
             # Preserve all raw observations. Only relevant, dated candidates are
             # classified; most recent first, with one reserved urgent article.
-            eligible=[dict(e,delivery_variant='rss_reported') for e in entries
-                      if e.get('published_at') and discovery_status(e,aliases)]
+            eligible=[]; other=[]
+            for e in entries:
+                if e.get('published_at') and discovery_status(e,aliases):
+                    eligible.append(dict(e,delivery_variant='rss_reported'))
+                else:
+                    other.append(e)
             eligible.sort(key=lambda e:e['published_at'],reverse=True)
-            out.put(topic,entries)
-            out.put(topic,eligible,urgent=eligible[:1] if urgent else ())
+            # The original RSS fields remain in each immutable raw event.
+            # Do not send a second copy merely to attach a delivery marker.
+            out.put(topic,eligible+other,urgent=eligible[:1] if urgent else ())
             preview.offer(entries)
             return
         candidates = [event for event in entries if discovery_status(event,aliases)
