@@ -37,7 +37,7 @@ def _infer(texts):
                 d={labels[j]:float(v) for j,v in enumerate(row)}
                 out.append(dict(sentiment=max(d,key=d.get),positive=d['positive'],negative=d['negative'],neutral=d['neutral'],score=d['positive']-d['negative']))
     return out
-def finbert(texts):
+def finbert(texts, metrics=None):
     """Bounded process-local prediction cache; durable decisions remain authoritative.
 
     Cache only the exact model input. Do not cache delivery identity or duplicate
@@ -50,10 +50,15 @@ def finbert(texts):
     limit=max(0,int(os.getenv('V6_FINBERT_CACHE_SIZE','4096')))
     with _FIN_LOCK:
         if not limit:
+            if metrics is not None:
+                metrics['finbert_inferred']=metrics.get('finbert_inferred',0)+len(texts)
             return _infer(texts)
         keys=[(os.getenv('FINBERT_PATH','ProsusAI/finbert'),
                os.getenv('NLP_MAX_TOKENS','128'),text) for text in texts]
         missing=list(dict.fromkeys(key for key in keys if key not in _PREDICTIONS))
+        if metrics is not None:
+            metrics['finbert_inferred']=metrics.get('finbert_inferred',0)+len(missing)
+            metrics['finbert_cache_hits']=metrics.get('finbert_cache_hits',0)+len(keys)-len(missing)
         for key,prediction in zip(missing,_infer([key[2] for key in missing]) if missing else []):
             _PREDICTIONS[key]=dict(prediction)
         # Return independent dicts before evicting (one batch can exceed limit).
