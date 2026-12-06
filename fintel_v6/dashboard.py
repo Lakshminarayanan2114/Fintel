@@ -361,7 +361,7 @@ with nav:
     page=st.segmented_control('Navigation',['Dashboard','Analytics','Audit'],default='Dashboard',label_visibility='collapsed')
 with control:
     refresh=st.toggle('Auto-refresh',value=True)
-interval='1s' if refresh else None
+interval='2s' if refresh else None
 if page=='Analytics':
     left,right=st.columns([4,6])
     with left:
