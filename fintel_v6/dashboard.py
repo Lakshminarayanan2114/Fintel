@@ -9,6 +9,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 from fintel_v6.common.db import query
 from fintel_v6.common.nse import subscribe,renew
+from fintel_v6.common.news import relevant,normalized
 from fintel_v6.common.publisher import recent_limit
 from fintel_v6.gold.provisional import current as provisional_window
 from fintel_v6.common.settings import MODE,IST,now,flag,ACTIVE_LIMIT
@@ -75,10 +76,22 @@ def processed_prices():
         WHERE symbol=%s ORDER BY sample_at DESC LIMIT 600) p ORDER BY sample_at""",(symbol,))
 def discovery(all_symbols=False):
     where='' if all_symbols else 'AND p.symbol=%s'
-    return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at AS rss_published_at,p.source_status,p.discovered_at
-        FROM preview_news p WHERE p.discovered_at>=now()-interval '7 days'
+    rows=cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at AS rss_published_at,p.source_status,p.discovered_at,s.aliases
+        FROM preview_news p JOIN securities s USING(symbol) WHERE s.listed AND p.discovered_at>=now()-interval '7 days'
         AND NOT EXISTS(SELECT 1 FROM news_publications n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
-        """+where+""" ORDER BY p.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
+        """+where+""" ORDER BY p.published_at DESC NULLS LAST LIMIT 1000""",() if all_symbols else (symbol,))
+    result=[]; seen=set()
+    for row in rows:
+        if not relevant(row['headline'],row['aliases']):
+            continue
+        key=(row['symbol'],normalized(row['headline']))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({k:v for k,v in row.items() if k!='aliases'})
+        if len(result)>=100:
+            break
+    return result
 def classified(all_symbols=False, historical=False):
     hours = recent_limit(now())
     operator = '<' if historical else '>='
