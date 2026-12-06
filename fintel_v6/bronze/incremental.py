@@ -90,8 +90,10 @@ def run(kind, stop):
     state_path = DATA/'checkpoints'/(name+'_python')/'state.json'
     consumer = KafkaConsumer(bootstrap_servers=BROKER, enable_auto_commit=False,
                              auto_offset_reset='none', group_id=None,
-                             fetch_max_bytes=32*1024*1024,
-                             max_partition_fetch_bytes=4*1024*1024,
+                             # Fetch responses include protocol overhead beyond record data.
+                             fetch_max_bytes=4*1024*1024,
+                             max_partition_fetch_bytes=1024*1024,
+                             receive_message_max_bytes=64*1024*1024,
                              receive_buffer_bytes=256*1024)
     try:
         parts = consumer.partitions_for_topic(topic)
