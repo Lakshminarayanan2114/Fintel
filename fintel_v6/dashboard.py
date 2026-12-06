@@ -170,8 +170,8 @@ def market():
         AND silver_projected_at IS NOT NULL AND published_at>=now()-(%s*interval '1 hour')
         ORDER BY published_at DESC LIMIT 1)n ON true ORDER BY a.symbol""",(recent_limit(now()),))
     news=latest_news()
-    overview=gridtable('Market overview',['Ticker','Price (₹)','Day %','Win %','Sentiment','Score'],
-        [[cell(r['symbol']),num(r['price'],'price'),num(r['day_pct'],'pct'),num(r['win_pct'],'pct'),
+    overview=gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],
+        [[cell(r['symbol']),num(r['price'],'price'),
           (h(r['sentiment'].title() if r['sentiment'] else None),sentiment(r['sentiment'])),num(r['score'],'score')] for r in rows])
     alerts=cached("""WITH movement AS (
         SELECT symbol,(array_agg(open ORDER BY bar_start))[1] AS first_price,
@@ -188,8 +188,8 @@ def market():
         [[cell(r['symbol']),num(r['change_pct'],'pct'),num(r['last_price'],'price'),(link(r),''),cell(r['sentiment'])] for r in alerts],220)
     html(status()+cards([('Tracked securities',len(rows),''),('Positive sentiment',sum(r['sentiment']=='positive' for r in rows),'pos'),
        ('Negative sentiment',sum(r['sentiment']=='negative' for r in rows),'neg'),('Neutral sentiment',sum(r['sentiment']=='neutral' for r in rows),'neu')])+
-       '<div class="cap">Sentiment distribution uses the latest classified article for each security. Missing sentiment is not neutral. Win % = latest finalized Gold window.</div>'+
-       '<div class="g2">'+overview+news_panel(news)+'</div>'+alert_table+gold_table(gold_rows()))
+
+       '<div class="g2">'+overview+news_panel(news)+'</div>'+alert_table)
 def analytics(hours):
     keepalive()
     latest=cached("""SELECT m.price,m.event_time,m.processed_at,g.window_end,g.close,g.win_pct
@@ -205,8 +205,8 @@ def analytics(hours):
        ('Latest news sentiment',str(article.get('sentiment') or '—').title(),sentiment(article.get('sentiment'))),
        ('FinBERT score',number(article.get('score'),'score'),'')])+
        '<div class="cap">Window end: '+fmt(latest['window_end'])+' · Latest processed price: '+number(latest['price'],'price')+' · Observation: '+fmt(latest['event_time'])+' · Price projection: '+fmt(latest['processed_at'])+'</div>')
-    stock=frame(cached("""SELECT last_event_time AS event_time,close AS price FROM market_bars
-      WHERE symbol=%s AND last_event_time>=now()-(%s*interval '1 hour') ORDER BY last_event_time LIMIT 20000""",(symbol,hours)))
+    stock=frame(cached("""SELECT window_end AS event_time,close AS price FROM gold_stock
+      WHERE symbol=%s AND window_end>=now()-(%s*interval '1 hour') ORDER BY window_end LIMIT 20000""",(symbol,hours)))
     live=frame(cached("""SELECT event_time,price FROM (SELECT event_time,price FROM market_samples WHERE symbol=%s
       AND sample_at>=now()-(%s*interval '1 hour') ORDER BY sample_at DESC LIMIT 900) x ORDER BY event_time""",(symbol,hours)))
     articles=cached("""SELECT n.headline,n.url,n.sentiment,n.score,n.published_at,n.available_at,n.timestamp_source,
@@ -224,7 +224,8 @@ def analytics(hours):
           AND event_time BETWEEN n.published_at+interval '15 minutes' AND n.published_at+interval '15 minutes 10 seconds' ORDER BY sample_at LIMIT 1)p15 ON true
       WHERE n.symbol=%s AND n.silver_projected_at IS NOT NULL AND n.published_at>=now()-(%s*interval '1 hour')
       ORDER BY n.published_at DESC LIMIT 100""",(symbol,hours))
-    series=pd.concat([stock,live],ignore_index=True)
+    series=stock.copy()
+    provisional_series=live if stock.empty else live[live.event_time>stock.event_time.max()] if not live.empty else live
     fig=go.Figure()
     if not series.empty:
         series=series.drop_duplicates('event_time',keep='last').sort_values('event_time')
@@ -234,12 +235,26 @@ def analytics(hours):
             at=row.event_time
             if prior is not None and (at-prior).total_seconds()>90: x.append(None);y.append(None)
             x.append(at.tz_localize(None));y.append(row.price);prior=at
-        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Processed price',line=dict(color='#235C96',width=2),connectgaps=False))
+        fig.add_trace(go.Scatter(x=x,y=y,mode='lines',name='Finalized Gold close',line=dict(color='#235C96',width=2),connectgaps=False))
+    if not provisional_series.empty:
+        fig.add_trace(go.Scatter(x=provisional_series.event_time.dt.tz_localize(None),
+            y=provisional_series.price,mode='lines',name='Recent processed price · provisional',
+            line=dict(color='#235C96',width=1.5,dash='dot'),connectgaps=False))
+    # News dots use the latest finalized Gold close at or before publication,
+    # only when that window is recent enough; otherwise retain observed price.
+    for r in articles:
+        if not stock.empty:
+            before=stock[(stock.event_time<=pd.Timestamp(r['published_at'])) &
+                (stock.event_time>=pd.Timestamp(r['published_at'])-pd.Timedelta(minutes=1))]
+            if not before.empty:
+                r['marker_price']=before.iloc[-1].price
+                continue
+        r['marker_price']=r['ref_price']
     for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
-        matches=[r for r in articles if r['sentiment']==label and r['ref_price'] is not None]
+        matches=[r for r in articles if r['sentiment']==label and r['marker_price'] is not None]
         if matches:
             fig.add_trace(go.Scatter(x=[r['published_at'].astimezone(IST).replace(tzinfo=None) for r in matches],
-                y=[r['ref_price'] for r in matches],mode='markers',name=label.title(),
+                y=[r['marker_price'] for r in matches],mode='markers',name=label.title(),
                 marker=dict(color=color,size=10,line=dict(color='white',width=1)),
                 text=[h(r['headline']) for r in matches],customdata=[r['score'] for r in matches],
                 hovertemplate='%{text}<br>%{x|%d %b %H:%M:%S} IST<br>₹%{y:.2f}<br>Score %{customdata:.3f}<extra></extra>'))
@@ -250,17 +265,17 @@ def analytics(hours):
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
             if fig.data: st.plotly_chart(chart_style(fig,340,symbol+str(hours)),width='stretch',key='price-news')
             else: st.caption('Waiting for processed stock observations.')
-            st.caption('5-minute Gold windows · 1-minute slide · 10-minute watermark. Dots use the preceding observed price at publication; missing matches are not invented.')
+            st.caption('Gold: 5m window · 1m slide · 10m watermark')
     with right: html(news_panel(news,'Latest news timeline'))
-    search_mark('price_chart',not series.empty)
+    search_mark('price_chart',not series.empty or not provisional_series.empty)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
     html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','15m ret %','Published (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
           num(r['ret5'],'pct'),num(r['ret15'],'pct'),cell(fmt(r['published_at']))] for r in articles],300)+
-        '<div class="cap">Observed association does not establish causation. Missing matches stay blank. Returns use observed prices near the stated horizons.</div>'+
-        gold_table(gold_rows(symbol))+
-        '<div class="cap">Provisional open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
+        
+        
+        '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
         ' · Processed ticks: '+h(provisional['ticks'])+' · Return: '+number(provisional['return_pct'],'pct')+
         ' · Mean sentiment: '+number(provisional['mean_sentiment'],'score')+'</div>')
     search_report()
@@ -283,13 +298,11 @@ def audit():
     html(status()+cards([('Tickers processed',totals['tickers'],''),('Distinct news articles',totals['articles'],''),
         ('Audit batches',totals['batches'],''),('Alerts generated',totals['alerts'],'')])+
         cards([('Reported tick inputs',inputs['ticks'],''),('Reported news inputs',inputs['news'],'')],True)+
-        gridtable('Gold processing summary',['Job name','Status','Batches','Input rows','Output rows','P95 (s)'],
-        [[cell(r['stage']),cell('FAILURES' if r['failures'] else 'SUCCESS'),cell(r['batches']),cell(r['inputs']),cell(r['outputs']),cell(r['p95_s'])]
+        gridtable('Gold processing summary',['Job name','Status','Batches','Input rows','Reported output / stored total','P95 (s)'],
+        [[cell(r['stage']),cell('FAILURES' if r['failures'] else 'SUCCESS'),cell(r['batches']),cell(r['inputs']),cell(r['outputs'] if r['outputs'] is not None else {'gold_stock':totals['stock_windows'],'gold_join':totals['integrated']}.get(r['stage'])),cell(r['p95_s'])]
         for r in stages if r['stage'] in ('gold_stock','gold_news','gold_join')],180)+
-        '<div class="cap">Gold join inputs are aggregated windows, not raw tick/news counts. Audit inputs are current-run reported records.</div>'+
-        gridtable('Gold alerts · derived from finalized matched windows',['Ticker','Window start','Alert type','Sentiment','Price chg %'],
-        [[cell(r['symbol']),cell(fmt(r['window_start'])),cell(alert_label(r)),num(r['avg_sentiment'],'score'),num(r['price_change_pct'],'pct')]
-        for r in gold if alert_label(r)!='—'],220)+
+        
+        
         gridtable('PostgreSQL Gold table counts',['Gold table','Total rows'],[[cell(k),cell(totals[v])] for k,v in
         [('stock_windows','stock_windows'),('classified_news distinct articles','articles'),('integrated','integrated'),('alerts','alerts'),('audit','batches')]],220)+
         gridtable('Layer processing latency · current run',['Stage','Batches','P95 (s)','Max (s)','≥2s','Failures'],
@@ -298,7 +311,7 @@ def audit():
         table(cached("""SELECT audit_id,run_id,query_id,batch_id,stage,status,input_count,output_count,late_records,
           started_at,completed_at,duration_ms,details FROM batch_audit WHERE run_id=%s ORDER BY audit_id DESC LIMIT 200""",(rid,)))
 
-html('<div class="hd"><div><span class="logo">FinTel</span><span class="sub">Market Intelligence</span></div><div class="m">GOLD V6 | NSE</div></div>')
+html('<div class="hd"><div><span class="logo">FinTel</span><span class="sub">Market Intelligence</span></div><div class="m">GOLD V6 | NSE · <strong class="'+('neu' if MODE=='sim' else 'pos')+'">● '+('SIMULATED MARKET' if MODE=='sim' else 'LIVE MARKET')+'</strong> · IST</div></div>')
 nav,control=st.columns([7,3])
 with nav:
     page=st.segmented_control('Navigation',['Dashboard','Analytics','Audit'],default='Dashboard',label_visibility='collapsed')
@@ -338,4 +351,4 @@ else:
     @st.fragment(run_every=interval)
     def market_panel(): market()
     market_panel()
-html('<div class="cap">Gold V6 · PostgreSQL · 5-minute windows / 1-minute slide · Market: '+('Simulation (GBM)' if MODE=='sim' else 'Live provider observations')+' | News: RSS · IST</div>')
+
