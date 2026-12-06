@@ -33,3 +33,14 @@ CREATE INDEX IF NOT EXISTS preview_news_symbol_time ON preview_news(symbol,publi
 ALTER TABLE preview_news ADD COLUMN IF NOT EXISTS source_status text NOT NULL DEFAULT 'TRUSTED_PENDING';
 CREATE INDEX IF NOT EXISTS preview_news_pub ON preview_news(published_at DESC);
 CREATE INDEX IF NOT EXISTS audit_run_stage ON batch_audit(run_id,stage,completed_at DESC);
+
+-- Shared decisions reserve one canonical Bronze delivery across priority serving and replay.
+CREATE TABLE IF NOT EXISTS news_decisions(
+    symbol text NOT NULL, content_hash text NOT NULL, article_id text NOT NULL,
+    canonical_id text NOT NULL, published_at timestamptz NOT NULL, fetched_at timestamptz NOT NULL,
+    text text NOT NULL, embedding real[], prediction jsonb, model text, source text[],
+    PRIMARY KEY(symbol,content_hash)
+);
+CREATE INDEX IF NOT EXISTS news_decisions_vectors ON news_decisions(symbol,published_at DESC)
+    WHERE prediction IS NOT NULL AND embedding IS NOT NULL;
+CREATE TABLE IF NOT EXISTS news_decision_seeds(query_id text PRIMARY KEY);

@@ -3,7 +3,7 @@ import argparse,concurrent.futures,logging,os,signal,threading,time,uuid
 from .settings import LIVE,MODE,STOCK_TOPIC,NEWS_TOPIC,NEWS_INTERVAL,now,session_open,log_setup
 from .nse import refresh,active
 from .providers import Simulator,reference,live_quote,stable
-from .news import fetch
+from .news import fetch,discovery_status
 from .outbox import Outbox
 from .preview import Preview
 from .db import execute
@@ -26,6 +26,7 @@ def run(kind,stop):
     jobs={}; last={}; seen_request={}; cache={}; seq={}; published_observations={}; rows=[]; last_sub=0; last_clock=0
     run_id=uuid.uuid4().hex; next_registry=0
     cache_lock=threading.Lock()
+    wanted_preview=set()
     # Dedicated publication clock: provider HTTP/registry/DB waits cannot stop
     # generation for symbols that are already active.
     def ticker():
@@ -47,7 +48,7 @@ def run(kind,stop):
                         events.append(event)
                 if events:
                     out.put(topic,events)
-                    preview.offer(events)
+                    preview.offer([e for e in events if e['symbol'] in wanted_preview])
             except Exception:
                 LOG.exception('Ticker persistence failed')
                 stop.set()
@@ -70,6 +71,8 @@ def run(kind,stop):
                 except Exception: LOG.warning('Subscription refresh failed; cached active list retained')
                 last_sub=mono
             active_symbols={r['symbol'] for r in rows}
+            wanted_preview={r['symbol'] for r in rows if r['leased']}
+            aliases={r['symbol']:r['aliases'] for r in rows}
             with cache_lock:
                 for symbol in list(cache):
                     if symbol not in active_symbols: cache.pop(symbol,None); last.pop(symbol,None)
@@ -79,7 +82,10 @@ def run(kind,stop):
                 try:
                     result=future.result()
                     if kind=='news':
-                        out.put(topic,result)
+                        actionable=sorted(
+                            (e for e in result if was_urgent and discovery_status(e,aliases.get(symbol,[]))=='TRUSTED_PENDING'),
+                            key=lambda e:e['published_at'],reverse=True)
+                        out.put(topic,result,urgent=actionable)
                         preview.offer(result)
                         status(symbol,kind,'FETCHED',str(len(result))+' RSS entries')
                         record('provider_news','provider-news-'+symbol,int(time.time()*1000),started,perf,input_count=len(result),output_count=len(result))
@@ -110,8 +116,9 @@ def run(kind,stop):
                 if kind=='stock' and not LIVE and sym in cache: continue
                 if not urgent and sum(not j[4] for j in jobs.values())>=4: continue
                 if urgent and sum(j[4] for j in jobs.values())>=2: continue
-                fn=fetch if kind=='news' else fetch_stock
-                jobs[sym]=((priority if urgent else normal).submit(fn,row),request,now(),time.perf_counter(),urgent)
+                pool=priority if urgent else normal
+                future=pool.submit(fetch,row,urgent) if kind=='news' else pool.submit(fetch_stock,row)
+                jobs[sym]=(future,request,now(),time.perf_counter(),urgent)
             if mono-last_clock>=10:
                 t=now().isoformat()
                 out.put(topic,[dict(kind=kind,symbol='__CLOCK__',event_id=stable(run_id,t),article_id=stable(run_id,t),event_time=t,published_at=t,fetched_at=t,control=True,mode=MODE)])

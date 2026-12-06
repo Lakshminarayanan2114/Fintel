@@ -11,9 +11,13 @@ class Outbox:
         c.execute('PRAGMA journal_mode=WAL')
         c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,topic TEXT,k TEXT,body TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,created REAL)')
+        if self.kind == 'news':
+            c.execute('CREATE TABLE IF NOT EXISTS priority_news(id TEXT PRIMARY KEY, symbol TEXT, body TEXT)')
+            c.execute('CREATE INDEX IF NOT EXISTS priority_news_symbol ON priority_news(symbol)')
         return c
-    def put(self,topic,events):
+    def put(self,topic,events,urgent=()):
         with self.db() as c:
+            priority_rows={}
             for e in events:
                 # Delivery identity includes the fetch so Bronze keeps each
                 # upstream observation and Silver can measure exact duplicates.
@@ -21,9 +25,27 @@ class Outbox:
                 if e['kind']=='news' and not e.get('control'):
                     ident=e['article_id']+':'+e['symbol']+':'+e['fetched_at']
                     if not c.execute('INSERT OR IGNORE INTO seen VALUES(?,?)',(ident,time.time())).rowcount: continue
-                c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],json.dumps(e,default=str)))
+                body=json.dumps(e,default=str)
+                c.execute('INSERT OR IGNORE INTO pending VALUES(?,?,?,?)',(ident,topic,e['symbol'],body))
+                if urgent and e['kind']=='news' and not e.get('control'):
+                    priority_rows[e['article_id'],e['symbol'],e['fetched_at']]=(ident,e['symbol'],body)
+            for e in urgent:
+                row=priority_rows.get((e['article_id'],e['symbol'],e['fetched_at']))
+                if row:
+                    c.execute('INSERT OR IGNORE INTO priority_news VALUES(?,?,?)',row)
             if self.kind=='news':
                 c.execute('DELETE FROM seen WHERE created<?',(time.time()-7*86400,))
+    def priority_batch(self, limit=4):
+        with self.db() as c:
+            return c.execute("""SELECT p.id,p.symbol,p.body FROM priority_news p JOIN (
+                SELECT min(rowid) AS first_id FROM priority_news GROUP BY symbol
+                ORDER BY first_id LIMIT ?
+            ) first ON p.rowid=first.first_id ORDER BY p.rowid""", (limit,)).fetchall()
+
+    def finish_priority(self, ids):
+        with self.db() as c:
+            c.executemany('DELETE FROM priority_news WHERE id=?', [(ident,) for ident in ids])
+
     def send_loop(self,stop):
         producer=None; last=time.monotonic(); sent=0; batch=0; started=now(); perf=time.perf_counter()
         try:

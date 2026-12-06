@@ -83,16 +83,18 @@ def stock(c,rows):
     return len(rows)
 def news(c,batch):
     return news_rows(c,batch.where("outcome='CANONICAL'").collect())
-def news_rows(c,rows):
+def news_rows(c,rows,alert=True):
     cols=('article_id','symbol','headline','publisher','url','published_at','fetched_at','available_at','sentiment','positive','negative','neutral','score','model','dedup_status')
     vals=[]
     for r in rows:
-        d=r.asDict(); d.update(available_at=now(),dedup_status='CANONICAL'); vals.append(tup(d,cols))
+        d=r.asDict() if hasattr(r,'asDict') else dict(r); d.update(available_at=now(),dedup_status='CANONICAL'); vals.append(tup(d,cols))
     # Preserve original availability time when rebuilding this projection.
     if vals:
         updates=','.join(k+'=excluded.'+k for k in cols if k not in ('article_id','symbol','available_at'))
         with c.cursor() as cur:
             cur.executemany('INSERT INTO news ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT(article_id,symbol) DO UPDATE SET '+updates,vals)
+    if not alert:
+        return len(rows)
     # Fresh preliminary informational alert, not a trading recommendation.
     with c.cursor() as cur:
         cur.executemany("""INSERT INTO alerts(article_id,symbol,created_at,score,price,price_time,status)

@@ -67,7 +67,8 @@ def processed_prices():
 def discovery(all_symbols=False):
     where='' if all_symbols else 'AND p.symbol=%s'
     return cached("""SELECT p.symbol,p.headline,p.publisher,p.url,p.published_at,p.source_status,p.discovered_at
-        FROM preview_news p WHERE NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
+        FROM preview_news p WHERE p.published_at>=now()-interval '7 days'
+        AND NOT EXISTS(SELECT 1 FROM news n WHERE n.symbol=p.symbol AND n.article_id=p.article_id)
         """+where+""" ORDER BY p.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
 def classified(all_symbols=False):
     where='' if all_symbols else 'WHERE n.symbol=%s'
@@ -75,31 +76,26 @@ def classified(all_symbols=False):
         FROM news n """+where+""" ORDER BY n.published_at DESC LIMIT 100""",() if all_symbols else (symbol,))
 dashboard_tab, analytics_tab, audit_tab=st.tabs(
     ['Dashboard','Analytics','Audit'],key='navigation',on_change='rerun')
-@st.fragment(run_every='2s')
+@st.fragment(run_every='1s')
 def overview():
     keepalive(); status_line()
-    summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
-        recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
-        SELECT (SELECT count(*) FROM active) AS companies,
-        (SELECT count(*) FROM latest_market p JOIN active a USING(symbol) WHERE p.event_time>=now()-interval '30 seconds') AS fresh,
-        (SELECT max(p.processed_at) FROM latest_market p JOIN active a USING(symbol)) AS latest_processing,
-        count(*) FILTER(WHERE sentiment='positive') AS positive,count(*) FILTER(WHERE sentiment='negative') AS negative,
-        count(*) FILTER(WHERE sentiment='neutral') AS neutral FROM recent""")[0]
-    c=st.columns(5)
-    for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh processed prices','Positive news · 24h','Negative news · 24h','Neutral news · 24h')):
-        col.metric(label,summary[k])
-    st.caption('Latest price processing: '+fmt(summary['latest_processing']))
     st.subheader(symbol+' · Market movement')
     processed=frame(processed_prices())
-    quotes=cached('SELECT price,event_time FROM latest_market WHERE symbol=%s',(symbol,))
+    quotes=cached("""SELECT price,event_time,processed FROM (
+        SELECT price,event_time,true AS processed FROM latest_market WHERE symbol=%s
+        UNION ALL
+        SELECT price,event_time,false AS processed FROM (
+            SELECT price,event_time FROM preview_market_samples WHERE symbol=%s
+                AND sample_at>=now()-interval '30 seconds' ORDER BY sample_at DESC LIMIT 1
+        ) p) quotes ORDER BY (processed AND event_time>=now()-interval '5 seconds') DESC,
+        event_time DESC,processed DESC LIMIT 1""",(symbol,symbol))
     ref=cached('SELECT close FROM reference_prices WHERE symbol=%s',(symbol,))
     provider=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='stock'",(symbol,))
     quote=quotes[0] if quotes else None
     close=ref[0]['close'] if ref else None
     state='Pending'
     if quote:
-        state='Processed' if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
+        state=('Processed' if quote['processed'] else 'Producer preview') if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
     elif provider and provider[0]['status']=='UNAVAILABLE':
         state='Unavailable'
     c=st.columns(4)
@@ -112,10 +108,38 @@ def overview():
         fig=go.Figure(go.Scatter(x=processed.sample_at,y=processed.price,name='Processed price',mode='lines+markers'))
         fig.update_yaxes(tickformat='.4f')
         st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
-    else: st.info('Awaiting a processed price for this company.')
+    else: st.caption('Awaiting the processed price history.')
+    st.subheader(symbol+' · Classified news')
+    selected_news=classified()
+    if selected_news:
+        latest=selected_news[0]
+        st.link_button(latest['headline'],latest['url'])
+        st.caption(f"{latest['sentiment'].title()} · {fmt(latest['published_at'])}")
+        table(selected_news)
+    else:
+        provider_news=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
+        if provider_news and provider_news[0]['status']=='UNAVAILABLE':
+            st.info('The news provider is currently unavailable.')
+        else:
+            st.info('No classified articles available for this company yet.')
+
+@st.fragment(run_every='8s')
+def company_overview():
+    summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
+        WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
+        recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
+        SELECT (SELECT count(*) FROM active) AS companies,
+        (SELECT count(*) FROM latest_market p JOIN active a USING(symbol) WHERE p.event_time>=now()-interval '30 seconds') AS fresh,
+        (SELECT max(p.processed_at) FROM latest_market p JOIN active a USING(symbol)) AS latest_processing,
+        count(*) FILTER(WHERE sentiment='positive') AS positive,count(*) FILTER(WHERE sentiment='negative') AS negative,
+        count(*) FILTER(WHERE sentiment='neutral') AS neutral FROM recent""")[0]
+    c=st.columns(5)
+    for col,k,label in zip(c,('companies','fresh','positive','negative','neutral'),('Monitored companies','Fresh processed prices','Positive news · 24h','Negative news · 24h','Neutral news · 24h')):
+        col.metric(label,summary[k])
+    st.caption('Latest price processing: '+fmt(summary['latest_processing']))
     st.subheader('Company and news overview')
     table(cached("""WITH a AS (SELECT s.symbol,s.name,s.nifty50 FROM securities s JOIN subscriptions t USING(symbol)
-        WHERE s.listed AND t.active AND (s.nifty50 OR t.lease_until>now()) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(max(50,ACTIVE_LIMIT))+"""),
+        WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
         counts AS (SELECT symbol,count(*) FILTER(WHERE sentiment='positive') AS positive,
         count(*) FILTER(WHERE sentiment='negative') AS negative,count(*) FILTER(WHERE sentiment='neutral') AS neutral
         FROM news WHERE published_at>=now()-interval '24 hours' GROUP BY symbol)
@@ -132,7 +156,7 @@ def overview():
     rows=classified(True)
     if rows: table(rows)
     else: st.info('No classified news committed yet.')
-    st.subheader('Discovered news · awaiting classification')
+    st.subheader('RSS discovery')
     rows=discovery(True)
     if rows:
         st.caption('Unverified-source links are discovery only, not approved news or sentiment. Social sources remain blocked.')
@@ -229,7 +253,9 @@ def audit():
         FROM batch_audit WHERE run_id=%s ORDER BY audit_id DESC LIMIT 300""",(run,)))
 try:
     if dashboard_tab.open:
-        with dashboard_tab: overview()
+        with dashboard_tab:
+            overview()
+            company_overview()
     elif analytics_tab.open:
         with analytics_tab:
             hours=st.radio('Time range',[1,4,24,168],format_func=lambda h:str(h)+' hours',horizontal=True,index=3)

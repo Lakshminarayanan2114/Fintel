@@ -1,4 +1,5 @@
 import calendar, re, html, hashlib
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode,urlparse
 from datetime import datetime,timezone,timedelta
 import requests,feedparser
@@ -18,11 +19,17 @@ def source_policy(source_url,article_url,publisher):
     return 'unverified'
 def clean(text):
     return ' '.join(html.unescape(re.sub(r'<[^>]*>',' ',str(text or ''))).split())
-def search_phrase(name,symbol):
-    short=re.sub(r'\s+(?:limited|ltd\.?)\s*$','',name,flags=re.I).strip()
-    return '"'+short+'" when:7d' if short else '"'+symbol+'" when:7d'
-def fetch(row):
-    url='https://news.google.com/rss/search?'+urlencode({'q':search_phrase(row['name'],row['symbol']),'hl':'en-IN','gl':'IN','ceid':'IN:en'})
+def short_name(name):
+    return re.sub(r'\s+(?:limited|ltd\.?)\s*$', '', name, flags=re.I).strip()
+
+
+def search_phrase(name, symbol):
+    name = (short_name(name) or symbol).replace('"', '')
+    return f'"{name}" when:7d'
+
+
+def fetch_query(symbol, phrase):
+    url='https://news.google.com/rss/search?'+urlencode({'q':phrase,'hl':'en-IN','gl':'IN','ceid':'IN:en'})
     r=requests.get(url,headers={'User-Agent':'Mozilla/5.0'},timeout=(2,5))
     r.raise_for_status()
     f=feedparser.parse(r.content)
@@ -34,19 +41,42 @@ def fetch(row):
         link=e.get('link','')
         published=datetime.fromtimestamp(calendar.timegm(pub),timezone.utc).isoformat() if pub else None
         out.append(dict(kind='news',article_id=stable(e.get('id') or link or e.get('title','')),
-            symbol=row['symbol'],headline=e.get('title',''),raw_text=e.get('summary',''),url=link,
+            symbol=symbol,headline=e.get('title',''),raw_text=e.get('summary',''),url=link,
             publisher=src.get('title',''),publisher_url=src.get('href',''),published_at=published,
-            fetched_at=stamp.isoformat(),raw_entry=dict(e),control=False))
+            fetched_at=stamp.isoformat(),rss_query=phrase,raw_entry=dict(e),control=False))
     return out
 
-def relevant(text,aliases):
-    lower=text.casefold()
+def fetch(row, urgent=False):
+    symbol = row['symbol']
+    company = search_phrase(row['name'], symbol)
+    if not urgent or company == f'"{symbol}" when:7d':
+        return fetch_query(symbol, company)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests_by_query = [pool.submit(fetch_query, symbol, phrase)
+                             for phrase in (company, f'"{symbol}" shares when:7d')]
+        entries = []
+        failures = []
+        for request in requests_by_query:
+            try:
+                entries.extend(request.result())
+            except (requests.RequestException, ValueError) as exc:
+                failures.append(exc)
+        if len(failures) == len(requests_by_query):
+            raise failures[0]
+        return entries
+
+def normalized(text):
+    return ' '.join(re.findall(r'[^\W_]+', text.casefold()))
+
+
+def relevant(text, aliases):
+    haystack = ' ' + normalized(text) + ' '
     for alias in aliases:
-        alias=alias.casefold().strip()
-        short=re.sub(r'\b(limited|ltd|ltd\.)\b','',alias).strip(' .')
-        for value in {alias,short}:
-            if len(value)>=3 and re.search(r'(?<!\w)'+re.escape(value)+r'(?!\w)',lower): return True
+        for value in {normalized(alias), normalized(short_name(alias))}:
+            if len(value) >= 3 and ' ' + value + ' ' in haystack:
+                return True
     return False
+
 
 def discovery_status(event,aliases):
     if event.get('control'): return None

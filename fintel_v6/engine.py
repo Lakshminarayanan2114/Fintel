@@ -1,5 +1,5 @@
 import logging,signal,threading,subprocess
-from .common.settings import log_setup,flag
+from .common.settings import log_setup
 from .common.spark import session
 from .bronze import job as bronze
 from .silver import stock,news
@@ -13,10 +13,6 @@ def main():
         for sig in (signal.SIGTERM,signal.SIGINT)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()):
             signal.signal(sig,lambda *_:stop.set())
     install_handlers()
-    # In fallback mode load the model before constructing the JVM.
-    if not flag('FINBERT_PANDAS_UDF',True):
-        LOG.info('PREWARM FinBERT in driver')
-        news.finbert(['Financial market warmup'])
     if stop.is_set(): return
     s=session(); install_handlers()
     proc=getattr(s.sparkContext._gateway,'proc',None)
@@ -24,7 +20,7 @@ def main():
     queries=[]
     try:
         LOG.info('PREPARE Silver news before starting streaming jobs')
-        start_news=news.prepare(s)
+        start_news=news.prepare(s, stop)
         if stop.is_set(): return
         for start in (lambda: [bronze.start(s,'stock'),bronze.start(s,'news')],
                       lambda: stock.start(s),lambda: [start_news()],

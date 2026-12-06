@@ -17,6 +17,7 @@ def session():
         .config('spark.ui.enabled','false')
         .config('spark.ui.showConsoleProgress','false')
         .config('spark.sql.streaming.stopTimeout','30000')
+        .config('spark.sql.streaming.noDataMicroBatches.enabled',os.getenv('V6_NO_DATA_MICROBATCHES','true'))
         .config('spark.ui.retainedJobs','50')
         .config('spark.ui.retainedStages','100')
         .config('spark.sql.ui.retainedExecutions','50')

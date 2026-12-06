@@ -4,7 +4,7 @@ from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
 from .common.db import execute
 from .audit.log import loop,drain
 LOG=logging.getLogger(__name__)
-def main():
+def supervise():
     log_setup(); stop=threading.Event()
     for sig in (signal.SIGINT,signal.SIGTERM)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()): signal.signal(sig,lambda *_:stop.set())
     os.environ.setdefault('FINTEL_RUN_ID',uuid.uuid4().hex)
@@ -70,4 +70,17 @@ def main():
             execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('FAILED' if failed else 'STOPPED',run))
         except Exception: LOG.exception('Final audit sync failed; spool retained')
     if failed: raise SystemExit(1)
+
+def main():
+    if os.name == 'nt':
+        supervise()
+        return
+    import fcntl
+    with (DATA/'supervisor.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit('A V6 supervisor already holds the lock for this data directory')
+        supervise()
+
 if __name__=='__main__': main()

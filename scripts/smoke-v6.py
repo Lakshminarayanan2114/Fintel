@@ -10,6 +10,7 @@ from kafka.admin import KafkaAdminClient,NewTopic
 from psycopg.conninfo import conninfo_to_dict
 from fintel_v6.common.settings import BROKER,DATA,DSN,MODE,STOCK_TOPIC,NEWS_TOPIC,now
 from fintel_v6.common.db import migrate,execute,query
+from fintel_v6.common.outbox import Outbox
 from fintel_v6.common.providers import Simulator,stable
 from fintel_v6.audit.log import loop
 if (MODE!='sim' or 'ci-fixture' not in DATA.parent.name
@@ -83,8 +84,14 @@ try:
     wait_for('news event-time advanced before late article',lambda:count("SELECT count(*) AS n FROM batch_audit WHERE stage='gold_news' AND details->>'watermark' IS NOT NULL AND details->>'watermark'<>'1970-01-01T00:00:00.000Z'")>0)
     t=base+timedelta(minutes=1)
     article=dict(kind='news',symbol='TESTFIN',article_id='ci-late-article',headline='Test Finance reports strong quarterly profits',raw_text='Test Finance profits rose strongly',publisher='Reuters',publisher_url='https://www.reuters.com',url='https://www.reuters.com/',published_at=t.isoformat(),fetched_at=(t+timedelta(minutes=4)).isoformat(),control=False)
+    outbox=Outbox('news')
+    outbox.put(NEWS_TOPIC,[article],urgent=[article])
+    wait_for('priority classification served before Kafka ingestion',lambda:count(
+        "SELECT count(*) AS n FROM news WHERE article_id='ci-late-article' AND sentiment IN ('positive','neutral','negative')")==1)
+    assert count("SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article' AND source IS NULL")==1
     send(NEWS_TOPIC,article)
-    wait_for('four-minute-late article classified and link committed',lambda:count("SELECT count(*) AS n FROM news WHERE article_id='ci-late-article' AND sentiment IN ('positive','neutral','negative') AND url IS NOT NULL")==1)
+    wait_for('four-minute-late article claimed by its Bronze delivery',lambda:count(
+        "SELECT count(*) AS n FROM news_decisions WHERE article_id='ci-late-article' AND source IS NOT NULL")==1)
     shutdown(engine)
     previous_starts=logpath.read_text(errors='replace').count(startup_marker)
     engine=launch()

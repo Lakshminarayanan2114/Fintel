@@ -5,23 +5,13 @@ but they have not completed Silver deduplication or FinBERT classification.
 A bounded buffer can drop preview entries only, never Kafka/Delta events.
 """
 import logging,threading,time
-from urllib.parse import urlparse
-from datetime import timedelta
 from .db import connect
-from .settings import parse_time,now,flag
-from .news import clean,relevant,source_policy,discovery_status
+from .settings import parse_time,flag
+from .news import clean,discovery_status
 LOG=logging.getLogger(__name__)
 
-def eligible_news(event,aliases):
-    if event.get('control'): return False
-    headline=clean(event.get('headline'))
-    url=urlparse(str(event.get('url') or ''))
-    if not headline or url.scheme not in ('http','https') or not url.hostname: return False
-    if source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')!='trusted': return False
-    if not relevant(headline+' '+clean(event.get('raw_text')),aliases): return False
-    try:
-        return parse_time(event['published_at'])<=parse_time(event['fetched_at'])+timedelta(minutes=1)
-    except (KeyError,TypeError,ValueError): return False
+def eligible_news(event, aliases):
+    return discovery_status(event, aliases) == 'TRUSTED_PENDING'
 
 class Preview:
     def __init__(self,kind,stop):
@@ -40,8 +30,8 @@ class Preview:
             while len(self.pending)>1000:
                 self.pending.pop(next(iter(self.pending)))
     def run(self):
-        aliases={}; last_alias=0.; last_prune=0.
-        while not self.stop.wait(2):
+        aliases={}; last_alias=0.
+        while not self.stop.wait(.5 if self.kind=='stock' else 2):
             with self.lock:
                 events=list(self.pending.values()); self.pending.clear()
             if not events: continue
@@ -60,6 +50,10 @@ class Preview:
                         if not aliases or time.monotonic()-last_alias>300:
                             aliases={r['symbol']:r['aliases'] for r in c.execute('SELECT symbol,aliases FROM securities WHERE listed')}
                             last_alias=time.monotonic()
+                        missing = list({e['symbol'] for e in events} - aliases.keys())
+                        if missing:
+                            aliases.update({r['symbol']:r['aliases'] for r in c.execute(
+                                'SELECT symbol,aliases FROM securities WHERE listed AND symbol=ANY(%s)', (missing,))})
                         vals=[]
                         for e in events:
                             status=discovery_status(e,aliases.get(e['symbol'],[]))
@@ -68,9 +62,5 @@ class Preview:
                         with c.cursor() as cur:
                             cur.executemany("""INSERT INTO preview_news(article_id,symbol,headline,publisher,url,published_at,discovered_at,source_status) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
                                 ON CONFLICT(article_id,symbol) DO UPDATE SET discovered_at=excluded.discovered_at,source_status=excluded.source_status""",vals)
-                    if time.monotonic()-last_prune>300:
-                        if self.kind=='stock': c.execute("DELETE FROM preview_market_samples WHERE sample_at<now()-interval '2 hours'")
-                        else: c.execute("DELETE FROM preview_news WHERE published_at<now()-interval '7 days'")
-                        last_prune=time.monotonic()
             except Exception as exc:
                 LOG.warning('Optional %s preview unavailable: %s',self.kind,type(exc).__name__)

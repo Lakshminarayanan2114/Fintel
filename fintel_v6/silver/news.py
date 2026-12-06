@@ -1,161 +1,153 @@
-"""One typed Delta ledger per news stream, preserving all processing outcomes."""
-import json,logging,os,time,hashlib
-from datetime import datetime,timedelta,timezone
-from pyspark.sql import functions as F,types as T
-from ..common.settings import DATA,MODE,now,parse_time,flag,SILVER_LIMIT_MS
-from ..common.spark import ensure,lineage
-from ..common.news import clean,discovery_status
-from ..common.db import query
+"""Silver news ledger and search-priority projection."""
+import json
+import logging
+import os
+import threading
+import time
+from collections import defaultdict
+from datetime import timedelta, timezone
+
+from pyspark.sql import functions as F, types as T
+
 from ..audit.log import record
-from .index import SemanticIndex
-from .models import classify,finbert
-LOG=logging.getLogger(__name__)
+from ..common.db import connect, query
+from ..common.outbox import Outbox
+from ..common.settings import DATA, SILVER_LIMIT_MS, now
+from ..common.spark import ensure, lineage
+from ..gold.serving import news_rows
+from .news_decisions import Decisions, validate
+
+LOG = logging.getLogger(__name__)
+
 SCHEMA=T.StructType(
     [T.StructField(k,T.StringType()) for k in ('topic','article_id','symbol','headline','text','publisher','url','outcome','canonical_id','content_hash','sentiment','model','reason','query_id')]
     +[T.StructField('partition',T.IntegerType()),T.StructField('offset',T.LongType()),T.StructField('batch_id',T.LongType())]
     +[T.StructField(k,T.TimestampType()) for k in ('published_at','fetched_at','silver_processed_at')]
     +[T.StructField(k,T.DoubleType()) for k in ('positive','negative','neutral','score','similarity')]
     +[T.StructField('embedding',T.ArrayType(T.FloatType())),T.StructField('control',T.BooleanType()),T.StructField('historical',T.BooleanType())])
-def aware(t):
-    return t.astimezone(timezone.utc)
-def prepare(s):
-    path=DATA/'silver'/'news'; ensure(s,path,SCHEMA)
-    ix=SemanticIndex(); ix.warm(); exact={}; qid=lineage('silver_news')
-    cutoff=now()-timedelta(hours=ix.hours)
-    def remember(r):
-        if r['outcome'] not in ('CANONICAL','SEMANTIC_DUPLICATE'): return
-        r=dict(r); r['published_at']=aware(r['published_at'])
-        exact[(r['symbol'],r['content_hash'])]=r
-        if r['outcome']=='CANONICAL': ix.add(r)
-    history=(s.read.format('delta').load(str(path)).where(F.col('outcome').isin('CANONICAL','SEMANTIC_DUPLICATE')&(F.col('published_at')>=F.lit(cutoff)))
-             .orderBy(F.desc('published_at')).limit(ix.limit).collect())
-    for r in reversed(history): remember(r.asDict())
-    # Recover the committed high-water batch from the authoritative Delta ledger once.
-    # One writer per checkpoint; txnAppId/txnVersion still protects Delta writes.
-    committed=s.read.format('delta').load(str(path)).where(F.col('query_id')==qid).agg(F.max('batch_id').alias('max_batch')).first().max_batch
-    last_committed=-1 if committed is None else int(committed)
-    aliases={}; last_alias=0; last_prune=0
-    if flag('FINBERT_PANDAS_UDF',True):
-        # Warm an executor Python worker; runtime worker reuse is best-effort.
-        s.createDataFrame([('Financial market warmup',)],['text']).coalesce(1).select(classify('text')).collect()
-    else: finbert(['Financial market warmup'])
-    def process(batch,bid):
-        nonlocal aliases,last_alias,last_prune,last_committed
-        started=now(); perf=time.perf_counter(); counts=dict(exact_duplicates=0,semantic_duplicates=0,rejected_count=0)
-        result=[]; candidates=[]; pending_hash={}; minilm_ms=0.; search_ms=0.; finbert_ms=None
+
+
+def validated(events):
+    symbols = list({event.get('symbol') for event, _ in events if event.get('symbol')})
+    aliases = {row['symbol']: row['aliases'] for row in query(
+        'SELECT symbol,aliases FROM securities WHERE listed AND symbol=ANY(%s)', (symbols,))} if symbols else {}
+    groups = defaultdict(list)
+    rejected = []
+    for event, metadata in events:
         try:
-            if bid<=last_committed:
-                record('silver_news',qid,bid,started,perf,status='REPLAY_COMMITTED')
+            row = dict(metadata, **validate(event, aliases.get(event.get('symbol'), [])))
+            if row.get('control'):
+                rejected.append(row)
+            else:
+                groups[row['symbol']].append(row)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            rejected.append(dict(metadata, article_id=event.get('article_id'), symbol=event.get('symbol'),
+                                 outcome='REJECTED', reason=str(exc)[:250]))
+    return groups, rejected
+
+
+def priority_loop(decisions, stop):
+    outbox = Outbox('news')
+    while not stop.is_set():
+        try:
+            queued = outbox.priority_batch()
+            if not queued:
+                stop.wait(.2)
+                continue
+            started = now()
+            perf = time.perf_counter()
+            groups, _ = validated([(json.loads(body), {}) for _, _, body in queued])
+            output = 0
+            for symbol, rows in groups.items():
+                with connect() as c:
+                    resolved = decisions.resolve(c, symbol, rows)
+                    output += news_rows(c, [r for r in resolved if r['outcome'] == 'CANONICAL'], alert=False)
+            outbox.finish_priority([ident for ident, _, _ in queued])
+            record('priority_news', 'priority-news', time.time_ns(), started, perf,
+                   input_count=len(queued), output_count=output)
+        except Exception:
+            LOG.exception('Priority classification failed; pending articles retained')
+            stop.wait(2)
+
+
+def prepare(s, stop=None):
+    path = DATA / 'silver' / 'news'
+    ensure(s, path, SCHEMA)
+    qid = lineage('silver_news')
+    ledger = s.read.format('delta').load(str(path))
+    decisions = Decisions()
+    # Import existing decisions once. An interrupted import is safe to retry.
+    with connect() as c:
+        seeded = c.execute('SELECT 1 FROM news_decision_seeds WHERE query_id=%s', (qid,)).fetchone()
+    if not seeded:
+        cutoff = now() - timedelta(hours=decisions.index.hours)
+        history = (ledger.where(F.col('outcome').isin('CANONICAL', 'SEMANTIC_DUPLICATE')
+                                & (F.col('published_at') >= F.lit(cutoff)))
+                   .orderBy('batch_id', 'partition', 'offset').collect())
+        decisions.seed([
+            dict(r.asDict(), published_at=r.published_at.astimezone(timezone.utc),
+                 fetched_at=r.fetched_at.astimezone(timezone.utc))
+            for r in history
+        ])
+        with connect() as c:
+            c.execute('INSERT INTO news_decision_seeds VALUES (%s) ON CONFLICT DO NOTHING', (qid,))
+    committed = ledger.where(F.col('query_id') == qid).agg(F.max('batch_id')).first()[0]
+    last_committed = -1 if committed is None else committed
+    if stop is not None:
+        threading.Thread(target=priority_loop, args=(decisions, stop), name='priority-news', daemon=True).start()
+
+    def process(batch, bid):
+        nonlocal last_committed
+        started = now()
+        perf = time.perf_counter()
+        try:
+            if bid <= last_committed:
+                record('silver_news', qid, bid, started, perf, status='REPLAY_COMMITTED')
                 return
-            rows=batch.select('topic','partition','offset','raw_payload').collect()
-            if not rows:
+            events = []
+            for raw in batch.select('topic', 'partition', 'offset', 'raw_payload').collect():
+                try:
+                    event = json.loads(raw.raw_payload)
+                    if not isinstance(event, dict):
+                        event = {}
+                except (ValueError, TypeError):
+                    event = {}
+                metadata = dict(topic=raw.topic, partition=raw.partition, offset=raw.offset,
+                                query_id=qid, batch_id=bid, control=False, historical=False)
+                events.append((event, metadata))
+            if not events:
                 return
-            if ix.disabled.exists(): ix.enabled=False
-            if time.monotonic()-last_prune>300:
-                if ix.enabled: ix.prune()
-                cutoff=now()-timedelta(hours=ix.hours)
-                for k in list(exact):
-                    if exact[k]['published_at']<cutoff: del exact[k]
-                last_prune=time.monotonic()
-            for raw in rows:
-                r=dict(topic=raw.topic,partition=raw.partition,offset=raw.offset,query_id=qid,batch_id=bid,control=False,historical=False)
-                try:
-                    d=json.loads(raw.raw_payload)
-                    r.update(article_id=d.get('article_id'),symbol=d.get('symbol'),headline=clean(d.get('headline')),publisher=d.get('publisher'),url=d.get('url'))
-                    r['published_at']=parse_time(d['published_at']); r['fetched_at']=parse_time(d['fetched_at'])
-                    if d.get('control'):
-                        r.update(control=True,outcome='CLOCK'); result.append(r); continue
-                    if not r['article_id'] or not r['headline'] or not r['url']: raise ValueError('missing article fields')
-                    if r['published_at']>r['fetched_at']+timedelta(minutes=1): raise ValueError('future publication')
-                    if time.monotonic()-last_alias>60:
-                        aliases={r['symbol']:r['aliases'] for r in query('SELECT symbol,aliases FROM securities WHERE listed')}
-                        last_alias=time.monotonic()
-                    r['text']=(r['headline']+' '+clean(d.get('raw_text'))).strip()
-                    policy=discovery_status(d,aliases.get(r['symbol'],[]))
-                    if policy!='TRUSTED_PENDING': raise ValueError('unverified publisher' if policy else 'invalid, blocked or irrelevant article')
-                    r['historical']=(r['fetched_at']-r['published_at']).total_seconds()>600
-                    r['content_hash']=hashlib.sha256(r['text'].casefold().encode()).hexdigest()
-                    key=(r['symbol'],r['content_hash'])
-                    old=exact.get(key) or pending_hash.get(key)
-                    if old:
-                        r.update(outcome='EXACT_DUPLICATE',canonical_id=old.get('canonical_id') or old['article_id'],similarity=1.)
-                        counts['exact_duplicates']+=1; result.append(r); continue
-                    pending_hash[key]=r; candidates.append(r)
-                except (ValueError,KeyError,TypeError,AttributeError) as exc:
-                    r.update(outcome='REJECTED',reason=str(exc)[:250]); counts['rejected_count']+=1; result.append(r)
-            vectors=None
-            if ix.enabled and candidates:
-                try:
-                    t=time.perf_counter(); vectors=ix.embed([r['text'] for r in candidates]); minilm_ms=(time.perf_counter()-t)*1000
-                    if minilm_ms>ix.budget:
-                        ix.disable('MiniLM exceeded semantic budget %.1fms'%minilm_ms)
-                        vectors=None
-                except Exception as exc:
-                    ix.disable('embedding error '+type(exc).__name__)
-            unique=[]; provisional=[]
-            for i,r in enumerate(candidates):
-                old=None; score=0.
-                if ix.enabled and vectors is not None:
-                    t=time.perf_counter()
-                    old,score=ix.match(r['symbol'],vectors[i],r['text'],r['published_at'])
-                    # Same-batch candidates, not committed to the persistent index yet.
-                    if old is None:
-                        from .index import financial_signature
-                        for earlier in provisional:
-                            if earlier['symbol']!=r['symbol'] or financial_signature(earlier['text'])!=financial_signature(r['text']): continue
-                            import numpy as np
-                            sim=float(np.asarray(earlier['embedding'],dtype='float32')@vectors[i])
-                            if sim>=ix.threshold and abs((r['published_at']-earlier['published_at']).total_seconds())<=ix.hours*3600:
-                                old=earlier; score=sim; break
-                    search_ms+=(time.perf_counter()-t)*1000
-                    if minilm_ms+search_ms>ix.budget:
-                        ix.disable('semantic budget exceeded'); old=None
-                    else: r['embedding']=vectors[i].tolist()
-                if old:
-                    r.update(outcome='SEMANTIC_DUPLICATE',canonical_id=old['article_id'],similarity=score); counts['semantic_duplicates']+=1
-                    result.append(r)
-                else:
-                    r.update(outcome='CANONICAL',canonical_id=r['article_id'],model=os.getenv('FINBERT_PATH','ProsusAI/finbert'))
-                    unique.append(r)
-                    if r.get('embedding') is not None: provisional.append(r)
-            # Resolve exact duplicates of a candidate which itself became a semantic duplicate.
-            redirects={(r['symbol'],r['article_id']):r['canonical_id'] for r in result if r['outcome']=='SEMANTIC_DUPLICATE'}
-            for r in result:
-                if r['outcome']=='EXACT_DUPLICATE':
-                    r['canonical_id']=redirects.get((r['symbol'],r['canonical_id']),r['canonical_id'])
-            use_udf=flag('FINBERT_PANDAS_UDF',True)
-            if unique and not use_udf:
-                t=time.perf_counter()
-                for row,prediction in zip(unique,finbert([row['text'] for row in unique])):
-                    row.update(prediction)
-                finbert_ms=(time.perf_counter()-t)*1000
-            result.extend(unique)
-            finished=now()
-            for r in result: r['silver_processed_at']=finished
-            if result:
-                enriched=s.createDataFrame(result,SCHEMA).coalesce(1)
-                if unique and use_udf:
-                    enriched=enriched.withColumn('_prediction',classify(F.when(F.col('outcome')=='CANONICAL',F.col('text'))))
-                    for name in ('sentiment','positive','negative','neutral','score'):
-                        enriched=enriched.withColumn(name,F.col('_prediction')[name])
-                    enriched=enriched.drop('_prediction')
-                (enriched.write.format('delta').mode('append')
-                    .option('txnAppId',qid).option('txnVersion',bid).save(str(path)))
-                last_committed=bid
-            for r in result: remember(r)
-            elapsed=(time.perf_counter()-perf)*1000
-            record('silver_news',qid,bid,started,perf,input_count=len(rows),output_count=len(result),canonical=len(unique),
-                minilm_ms=round(minilm_ms,1),cosine_ms=round(search_ms,1),finbert_driver_ms=finbert_ms,
-                semantic_enabled=ix.enabled,spec_limit_ms=SILVER_LIMIT_MS,within_spec=elapsed<SILVER_LIMIT_MS,**counts)
+            groups, result = validated(events)
+            for symbol, rows in groups.items():
+                # Release the per-company lock between bounded inference batches.
+                for i in range(0, len(rows), 8):
+                    with connect() as c:
+                        result.extend(decisions.resolve(c, symbol, rows[i:i+8]))
+            finished = now()
+            for row in result:
+                row['silver_processed_at'] = finished
+            (s.createDataFrame(result, SCHEMA).coalesce(1).write.format('delta').mode('append')
+             .option('txnAppId', qid).option('txnVersion', bid).save(str(path)))
+            last_committed = bid
+            record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
+                   canonical=sum(r['outcome'] == 'CANONICAL' for r in result),
+                   exact_duplicates=sum(r['outcome'] == 'EXACT_DUPLICATE' for r in result),
+                   semantic_duplicates=sum(r['outcome'] == 'SEMANTIC_DUPLICATE' for r in result),
+                   rejected_count=sum(r['outcome'] == 'REJECTED' for r in result),
+                   semantic_enabled=decisions.index.enabled, spec_limit_ms=SILVER_LIMIT_MS,
+                   within_spec=(time.perf_counter()-perf)*1000 < SILVER_LIMIT_MS)
         except Exception as exc:
-            record('silver_news',qid,bid,started,perf,status='FAILED',error=type(exc).__name__)
+            record('silver_news', qid, bid, started, perf, status='FAILED', error=type(exc).__name__)
             raise
+
     def launch():
-        return (s.readStream.format('delta') .option('maxFilesPerTrigger',int(os.getenv('NEWS_MAX_FILES','2'))).load(str(DATA/'bronze'/'news'))
-            .writeStream.queryName('silver_news').foreachBatch(process).outputMode('append')
-            .option('checkpointLocation',str(DATA/'checkpoints'/'silver_news'))
-            .trigger(processingTime=os.getenv('TRIGGER_SECONDS','1')+' seconds').start())
+        return (s.readStream.format('delta').option('maxFilesPerTrigger', int(os.getenv('NEWS_MAX_FILES', '2')))
+                .load(str(DATA / 'bronze' / 'news')).writeStream.queryName('silver_news')
+                .foreachBatch(process).outputMode('append')
+                .option('checkpointLocation', str(DATA / 'checkpoints' / 'silver_news'))
+                .trigger(processingTime=os.getenv('TRIGGER_SECONDS', '1') + ' seconds').start())
     return launch
+
 
 def start(s):
     return prepare(s)()
