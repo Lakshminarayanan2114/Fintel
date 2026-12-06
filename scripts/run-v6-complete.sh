@@ -26,6 +26,7 @@ case "${V6_RUN_MODE:-sim}" in
 esac
 echo "FinTel mode: LIVE_TICK=$LIVE_TICK (selected at launch)"
 # Explicit overrides are available for rollback and comparable benchmarks.
+export V6_HYBRID="${V6_HYBRID:-false}"
 export V6_DELTA_RS_BRONZE="${V6_DELTA_RS_BRONZE:-true}"
 export V6_DELTA_RS_STOCK="${V6_DELTA_RS_STOCK:-true}"
 export V6_DELTA_RS_NEWS="${V6_DELTA_RS_NEWS:-true}"
