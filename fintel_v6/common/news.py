@@ -60,9 +60,9 @@ def fetch(row, urgent=False, on_entries=None):
         if on_entries is not None:
             on_entries(entries)
         return entries
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         requests_by_query = [pool.submit(fetch_query, symbol, phrase)
-                             for phrase in (company, company.replace('when:7d','when:30d'), f'"{symbol}" shares when:7d')]
+                             for phrase in (company, f'"{symbol}" shares when:7d')]
         results = {}
         failures = []
         for request in as_completed(requests_by_query):
@@ -76,7 +76,12 @@ def fetch(row, urgent=False, on_entries=None):
                     on_entries(entries)
         if len(failures) == len(requests_by_query):
             raise failures[0]
-        return [entry for request in requests_by_query for entry in results.get(request, ())]
+        entries = [entry for request in requests_by_query for entry in results.get(request, ())]
+    if not entries:
+        entries = fetch_query(symbol, company.replace('when:7d','when:30d'))
+        if on_entries is not None:
+            on_entries(entries)
+    return entries
 
 def normalized(text):
     return ' '.join(re.findall(r'[^\W_]+', text.casefold()))
