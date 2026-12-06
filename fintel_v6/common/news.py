@@ -94,8 +94,8 @@ def relevant(text, aliases):
         # A bare single-word name/ticker is not an entity match.
         if len(short) >= 3 and len(short.split()) == 1:
             ticker = re.escape(short)
-            if re.search(r'\\b(?:nse|bse) '+ticker+r'\\b|\\b'+ticker+
-                         r' (?:share price|stock price|shares (?:rise|fall|gain|drop|jump|slip)|quarterly results|q[1-4] results)\\b', haystack):
+            if re.search(r'\b(?:nse|bse) '+ticker+r'\b|\b'+ticker+
+                         r' (?:share price|stock price|shares (?:rise|fall|gain|drop|jump|slip)|quarterly results|q[1-4] results|reports (?:profits?|loss(?:es)?|earnings|revenue|results))\b', haystack):
                 return True
     return False
 
