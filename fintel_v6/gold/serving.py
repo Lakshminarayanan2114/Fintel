@@ -160,28 +160,36 @@ def stock_quote_rows(source, commit, selected, since):
     import pyarrow.parquet as parquet
 
     fields=('symbol','event_id','event_time','fetched_at','price','volume','source','mode','control')
+    def records():
+        for line in commit.read_text().splitlines():
+            add=json.loads(line).get('add')
+            if add and add.get('dataChange',True):
+                yield from parquet.ParquetFile(source/unquote(add['path'])).read(columns=fields).to_pylist()
+    return quote_rows_from_records(records(), selected, since)
+
+
+def quote_rows_from_records(rows, selected, since):
+    """Reuse already-read committed rows rather than re-reading Parquet."""
+    fields=('symbol','event_id','event_time','fetched_at','price','volume','source','mode','control')
     latest, samples = {}, {}
-    for line in commit.read_text().splitlines():
-        add=json.loads(line).get('add')
-        if not add or not add.get('dataChange',True):
+    for original in rows:
+        row=dict(original)
+        if row['control'] or not row['symbol']:
             continue
-        for row in parquet.ParquetFile(source/unquote(add['path'])).read(columns=fields).to_pylist():
-            if row['control'] or not row['symbol']:
-                continue
-            for field in ('event_time','fetched_at'):
-                value=row[field]
-                row[field]=value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
-            at=row['event_time']
-            if at<since:
-                continue
-            symbol=row['symbol']
-            prior=latest.get(symbol)
-            if prior is None or (at,row['event_id'])>(prior['event_time'],prior['event_id']):
-                latest[symbol]=row
-            if symbol in selected:
-                key=(symbol,at.replace(microsecond=0))
-                if key not in samples or (at,row['event_id'])>samples[key][:2]:
-                    samples[key]=(at,row['event_id'],row['price'])
+        for field in ('event_time','fetched_at'):
+            value=row[field]
+            row[field]=value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+        at=row['event_time']
+        if at<since:
+            continue
+        symbol=row['symbol']
+        prior=latest.get(symbol)
+        if prior is None or (at,row['event_id'])>(prior['event_time'],prior['event_id']):
+            latest[symbol]=row
+        if symbol in selected:
+            key=(symbol,at.replace(microsecond=0))
+            if key not in samples or (at,row['event_id'])>samples[key][:2]:
+                samples[key]=(at,row['event_id'],row['price'])
     quotes=[tuple(latest[symbol][field] for field in fields[:-1]) for symbol in sorted(latest)]
     return quotes, {key:(at,price) for key,(at,_,price) in samples.items()}
 
