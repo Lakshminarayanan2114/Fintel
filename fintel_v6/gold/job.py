@@ -16,7 +16,7 @@ def market_windows(stream):
             'open','high','low','close','tick_count','volume','volatility'))
 def news_windows(stream):
     # Historical discovery/backfill is preserved in Silver/serving, not injected into live windows.
-    d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND reason='PUBLISHER_VERIFIED' AND NOT historical)")
+    d=stream.where("outcome='CLOCK' OR (outcome='CANONICAL' AND reason IN ('PUBLISHER_VERIFIED','RSS_REPORTED') AND NOT historical)")
     return (d.withWatermark('published_at','10 minutes')
         .withColumn('w',F.window('published_at','5 minutes','1 minute'))
         .groupBy('symbol','w')
