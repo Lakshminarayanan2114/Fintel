@@ -102,7 +102,7 @@ def classified(all_symbols=False, historical=False):
     args = (hours,) if all_symbols else (hours,symbol)
     return cached("""SELECT n.symbol,n.headline,n.publisher,n.url,n.published_at,n.category,
         n.sentiment,round(n.score::numeric,3) AS score,n.rss_published_at,n.publisher_modified_at,
-        n.discovered_at,n.verified_at,n.processed_at,n.available_at,n.timestamp_source
+        n.discovered_at,n.verified_at,n.processed_at,n.available_at,n.timestamp_source,n.silver_projected_at
         FROM classified_news n WHERE n.published_at """+operator+""" now()-(%s*interval '1 hour')"""+where+"""
         ORDER BY n.published_at DESC LIMIT 100""",args)
 dashboard_tab, analytics_tab, audit_tab=st.tabs(
@@ -125,13 +125,13 @@ def overview():
             p.event_time DESC,p.processed DESC LIMIT 1
     )
     SELECT q.*,r.close,p.status,m.price AS processed_price,m.event_time AS processed_time,
-           n.headline,n.url,n.published_at,n.sentiment,n.category,n.timestamp_source,np.status AS news_status
+           n.headline,n.url,n.published_at,n.sentiment,n.category,n.timestamp_source,n.silver_projected_at,np.status AS news_status
     FROM selected s LEFT JOIN quote q ON true LEFT JOIN market m ON true
     LEFT JOIN reference_prices r USING(symbol)
     LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'
     LEFT JOIN provider_status np ON np.symbol=s.symbol AND np.kind='news'
     LEFT JOIN LATERAL (
-        SELECT headline,url,published_at,sentiment,category,timestamp_source FROM classified_news
+        SELECT headline,url,published_at,sentiment,category,timestamp_source,silver_projected_at FROM classified_news
         WHERE symbol=s.symbol AND published_at>=now()-(%s*interval '1 hour') ORDER BY published_at DESC LIMIT 1
     ) n ON true""",(symbol,hours))[0]
     close=quote['close']
@@ -155,7 +155,8 @@ def overview():
         url = quote['url'] or ''
         title = (f'<a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{headline}</a>'
                  if url.lower().startswith(('https://', 'http://')) else headline)
-        article = f'<p>{title}</p><p class="observation">{escape(quote["category"])} · {escape(quote["timestamp_source"])} · {escape(quote["sentiment"].title())} · {fmt(quote["published_at"])}</p>'
+        projection = 'Silver committed' if quote['silver_projected_at'] else 'Classified · Silver projection not confirmed'
+        article = f'<p>{title}</p><p class="observation">{escape(quote["category"])} · {escape(quote["timestamp_source"])} · {projection} · {escape(quote["sentiment"].title())} · {fmt(quote["published_at"])}</p>'
     elif quote['news_status']=='UNAVAILABLE':
         article = '<p>The news provider is currently unavailable.</p>'
     else:
@@ -275,7 +276,7 @@ def analytics(hours):
     stock=frame(cached("""SELECT bar_end,close FROM market_bars WHERE symbol=%s
         AND bar_end>=now()-(%s*interval '1 hour') ORDER BY bar_end LIMIT 20000""",(symbol,hours)))
     live=frame(processed_prices())
-    articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,n.timestamp_source,
+    articles=frame(cached("""SELECT n.headline,n.publisher,n.url,n.published_at,n.available_at,n.sentiment,n.score,n.timestamp_source,n.silver_projected_at,
         p.price AS preceding_processed_price,p.event_time AS price_time
         FROM classified_news n LEFT JOIN LATERAL(SELECT price,event_time FROM market_samples
         WHERE symbol=n.symbol AND sample_at BETWEEN date_trunc('second',n.published_at-interval '3 minutes')
