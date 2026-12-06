@@ -60,6 +60,11 @@ CREATE OR REPLACE VIEW verified_news AS
     SELECT n.*,p.original_url,p.rss_published_at,p.publisher_published_at,p.publisher_modified_at,
            p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source
     FROM news n JOIN news_publications p USING(symbol,article_id)
+    WHERE p.timestamp_source='PUBLISHER_VERIFIED' AND n.published_at=p.publisher_published_at;
+CREATE OR REPLACE VIEW classified_news AS
+    SELECT n.*,p.original_url,p.rss_published_at,p.publisher_published_at,p.publisher_modified_at,
+           p.discovered_at,p.verified_at,p.processed_at,p.category,p.timestamp_source
+    FROM news n JOIN news_publications p USING(symbol,article_id)
     WHERE n.published_at=coalesce(p.publisher_published_at,p.rss_published_at);
 CREATE TABLE IF NOT EXISTS news_verification_epoch(
     singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), started_at timestamptz NOT NULL DEFAULT now()
