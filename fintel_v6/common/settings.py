@@ -38,7 +38,7 @@ def session_open(t):
 def log_setup():
     class Formatter(logging.Formatter):
         def formatTime(self,record,datefmt=None):
-            return datetime.fromtimestamp(record.created,IST).isoformat(timespec='milliseconds')
+            return datetime.fromtimestamp(record.created,IST).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]+' IST'
     h=logging.StreamHandler()
     h.setFormatter(Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
     logging.basicConfig(level=logging.INFO,handlers=[h],force=True)
