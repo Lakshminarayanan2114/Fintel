@@ -76,6 +76,15 @@ class Decisions:
         if self.index.enabled:
             self.index.warm()
         finbert(['Financial market warmup'])
+        if os.getenv('V6_FINBERT_BATCH_WARMUP','false').lower() == 'true':
+            # Exercise real batch shapes before accepting Silver workload.
+            # These synthetic inputs are never published or persisted.
+            from .models import _infer, _FIN_LOCK
+            with _FIN_LOCK:
+                for size in (8, 4, 8):
+                    _infer([('Financial markets report changes in earnings, revenue, '
+                             'operating costs and investor expectations. ' * 4)
+                            for _ in range(size)])
 
     def seed(self, rows):
         with connect() as c:
