@@ -1,5 +1,5 @@
 """Foreground supervisor; starts all services using the active single venv."""
-import os,sys,time,signal,uuid,subprocess,threading,logging
+import os,sys,time,signal,uuid,subprocess,threading,logging,json
 from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
 from .common.db import execute
 from .common.infra import wait_ready
@@ -41,7 +41,18 @@ def supervise():
             else: p.terminate()
         except OSError: p.terminate()
     try:
-        for name in specs: launch(name)
+        for name in specs:
+            if name in ('stock','news') and flag('V6_START_PRODUCERS_AFTER_ENGINE') and 'engine' in processes:
+                ready=DATA/'engine-ready.json'
+                deadline=time.monotonic()+float(os.getenv('V6_ENGINE_READY_TIMEOUT','240'))
+                while not stop.is_set():
+                    if processes['engine'].poll() is not None or time.monotonic()>=deadline:
+                        raise RuntimeError('Engine did not become ready before producer startup')
+                    if ready.exists() and json.loads(ready.read_text()).get('run_id')==run:
+                        break
+                    stop.wait(.2)
+                if stop.is_set(): break
+            launch(name)
         while not stop.wait(1):
             for name,p in list(processes.items()):
                 if p.poll() is not None:
