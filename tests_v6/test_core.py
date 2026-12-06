@@ -62,6 +62,43 @@ def test_news_discovery_policy_and_query():
     assert discovery_status(e,['TCS']) is None
 
 
+def test_urgent_rss_keeps_company_results_when_ticker_query_fails(monkeypatch):
+    from fintel_v6.common import news
+
+    phrases = []
+
+    def fetch_query(symbol, phrase):
+        phrases.append(phrase)
+        if phrase == '"TESTFIN" shares when:7d':
+            raise news.requests.Timeout()
+        return [{'symbol': symbol}]
+
+    monkeypatch.setattr(news, 'fetch_query', fetch_query)
+    assert news.fetch({'symbol': 'TESTFIN', 'name': 'Test Finance Limited'}, urgent=True) == [
+        {'symbol': 'TESTFIN'}
+    ]
+    assert set(phrases) == {'"Test Finance" when:7d', '"TESTFIN" shares when:7d'}
+    assert news.relevant('Test-Finance raises its guidance', ['Test Finance Limited'])
+
+
+def test_priority_outbox_keeps_raw_rows_and_interleaves_symbols(monkeypatch, tmp_path):
+    from fintel_v6.common import outbox
+
+    monkeypatch.setattr(outbox, 'DATA', tmp_path)
+    box = outbox.Outbox('news')
+    events = [
+        {'kind': 'news', 'symbol': symbol, 'article_id': str(i), 'fetched_at': '2026-12-01T10:00:00Z'}
+        for i, symbol in enumerate(('FIRST', 'FIRST', 'SECOND', 'THIRD'))
+    ]
+    box.put('isolated-news', events, urgent=events[:3])
+    first_pass = box.priority_batch()
+    assert [symbol for _, symbol, _ in first_pass] == ['FIRST', 'SECOND']
+    box.finish_priority([ident for ident, _, _ in first_pass])
+    assert [symbol for _, symbol, _ in box.priority_batch()] == ['FIRST']
+    with box.db() as connection:
+        assert connection.execute('SELECT count(*) FROM pending').fetchone()[0] == len(events)
+
+
 def test_kafka_backlog_uses_offsets_after_consumption():
     from fintel_v6.audit.progress import kafka_backlog
     source=dict(description='KafkaV2[Subscribe[stocks]]',endOffset={'stocks':{'0':12,'1':8}},

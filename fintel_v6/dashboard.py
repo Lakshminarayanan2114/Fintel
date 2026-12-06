@@ -78,53 +78,61 @@ dashboard_tab, analytics_tab, audit_tab=st.tabs(
     ['Dashboard','Analytics','Audit'],key='navigation',on_change='rerun')
 @st.fragment(run_every='1s')
 def overview():
-    keepalive(); status_line()
-    st.subheader(symbol+' · Market movement')
+    keepalive()
+    with st.container(key='selected-'+symbol):
+        st.subheader(symbol+' · Market movement')
+        quote=query("""WITH selected(symbol) AS (VALUES (%s::text)), quote AS (
+            SELECT p.price,p.event_time,p.processed FROM (
+                SELECT m.price,m.event_time,true AS processed FROM latest_market m JOIN selected USING(symbol)
+                UNION ALL
+                SELECT p.price,p.event_time,false FROM (
+                    SELECT m.price,m.event_time FROM preview_market_samples m JOIN selected USING(symbol)
+                    WHERE m.sample_at>=now()-interval '30 seconds' ORDER BY m.sample_at DESC LIMIT 1
+                ) p
+            ) p ORDER BY (p.processed AND p.event_time>=now()-interval '5 seconds') DESC,
+                p.event_time DESC,p.processed DESC LIMIT 1
+        )
+        SELECT q.*,r.close,p.status FROM selected s LEFT JOIN quote q ON true
+        LEFT JOIN reference_prices r USING(symbol)
+        LEFT JOIN provider_status p ON p.symbol=s.symbol AND p.kind='stock'""",(symbol,))[0]
+        close=quote['close']
+        market_price=quote['price']
+        state='Pending'
+        if market_price is not None:
+            state=('Processed' if quote['processed'] else 'Producer preview') if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
+        elif quote['status']=='UNAVAILABLE':
+            state='Unavailable'
+        c=st.columns(4)
+        c[0].metric('Current price',price(market_price))
+        c[1].metric('Previous close',price(close))
+        c[2].metric('Change vs close',f"{100*(market_price/close-1):+.3f}%" if market_price is not None and close else '—')
+        c[3].metric('Price status',state)
+        if quote['event_time'] is not None: st.caption('Last market observation: '+fmt(quote['event_time']))
+        st.subheader(symbol+' · Classified news')
+        selected_news=query("""SELECT headline,url,published_at,sentiment FROM news
+            WHERE symbol=%s ORDER BY published_at DESC LIMIT 1""",(symbol,))
+        if selected_news:
+            latest=selected_news[0]
+            st.link_button(latest['headline'],latest['url'])
+            st.caption(f"{latest['sentiment'].title()} · {fmt(latest['published_at'])}")
+        else:
+            provider_news=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
+            if provider_news and provider_news[0]['status']=='UNAVAILABLE':
+                st.info('The news provider is currently unavailable.')
+            else:
+                st.info('No classified articles available for this company yet.')
+
+@st.fragment(run_every='8s')
+def company_overview():
+    status_line()
     processed=frame(processed_prices())
-    quotes=cached("""SELECT price,event_time,processed FROM (
-        SELECT price,event_time,true AS processed FROM latest_market WHERE symbol=%s
-        UNION ALL
-        SELECT price,event_time,false AS processed FROM (
-            SELECT price,event_time FROM preview_market_samples WHERE symbol=%s
-                AND sample_at>=now()-interval '30 seconds' ORDER BY sample_at DESC LIMIT 1
-        ) p) quotes ORDER BY (processed AND event_time>=now()-interval '5 seconds') DESC,
-        event_time DESC,processed DESC LIMIT 1""",(symbol,symbol))
-    ref=cached('SELECT close FROM reference_prices WHERE symbol=%s',(symbol,))
-    provider=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='stock'",(symbol,))
-    quote=quotes[0] if quotes else None
-    close=ref[0]['close'] if ref else None
-    state='Pending'
-    if quote:
-        state=('Processed' if quote['processed'] else 'Producer preview') if (now()-quote['event_time']).total_seconds()<=30 else 'Stale'
-    elif provider and provider[0]['status']=='UNAVAILABLE':
-        state='Unavailable'
-    c=st.columns(4)
-    c[0].metric('Current price',price(quote['price']) if quote else '—')
-    c[1].metric('Previous close',price(close))
-    c[2].metric('Change vs close',f"{100*(quote['price']/close-1):+.3f}%" if quote and close else '—')
-    c[3].metric('Price status',state)
-    if quote: st.caption('Last market observation: '+fmt(quote['event_time']))
     if not processed.empty:
         fig=go.Figure(go.Scatter(x=processed.sample_at,y=processed.price,name='Processed price',mode='lines+markers'))
         fig.update_yaxes(tickformat='.4f')
         st.plotly_chart(chart_style(fig,290,symbol),width='stretch',key='overview-price')
-    else: st.caption('Awaiting the processed price history.')
-    st.subheader(symbol+' · Classified news')
     selected_news=classified()
     if selected_news:
-        latest=selected_news[0]
-        st.link_button(latest['headline'],latest['url'])
-        st.caption(f"{latest['sentiment'].title()} · {fmt(latest['published_at'])}")
         table(selected_news)
-    else:
-        provider_news=cached("SELECT status FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
-        if provider_news and provider_news[0]['status']=='UNAVAILABLE':
-            st.info('The news provider is currently unavailable.')
-        else:
-            st.info('No classified articles available for this company yet.')
-
-@st.fragment(run_every='8s')
-def company_overview():
     summary=cached("""WITH active AS (SELECT s.symbol FROM securities s JOIN subscriptions t USING(symbol)
         WHERE s.listed AND (s.nifty50 OR (t.active AND t.lease_until>now())) ORDER BY s.nifty50 DESC,t.requested_at DESC,s.symbol LIMIT """+str(ACTIVE_LIMIT)+"""),
         recent AS (SELECT n.* FROM news n JOIN active a USING(symbol) WHERE n.published_at>=now()-interval '24 hours')
