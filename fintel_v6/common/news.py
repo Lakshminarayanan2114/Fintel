@@ -100,7 +100,7 @@ def relevant(text, aliases):
         if len(short) >= 3 and len(short.split()) == 1:
             ticker = re.escape(short)
             if re.search(r'\b(?:nse|bse) '+ticker+r'\b|\b'+ticker+
-                         r' (?:share price|stock price|shares (?:rise|fall|gain|drop|jump|slip)|quarterly results|q[1-4] results|reports (?:profits?|loss(?:es)?|earnings|revenue|results))\b', haystack):
+                         r' (?:share price|stock price|shares (?:rise|fall|gain|drop|jump|slip|rally|surge|tumble|in focus)|stock (?:rises|falls|gains|drops|jumps|rallies|surges)|quarterly results|q[1-4] (?:results|earnings|profit|revenue)|reports (?:profits?|loss(?:es)?|earnings|revenue|results))\b', haystack):
                 return True
     return False
 
