@@ -4,6 +4,7 @@ from .common.settings import ROOT,DATA,MODE,now,log_setup,flag
 from .common.db import execute
 from .common.infra import wait_ready
 from .audit.log import loop,drain
+from .audit.summary import monitor,emit
 LOG=logging.getLogger(__name__)
 def supervise():
     log_setup(); stop=threading.Event()
@@ -28,6 +29,7 @@ def supervise():
     if os.getenv('V6_SKIP_DASHBOARD','false').lower()!='true':
         specs['dashboard']=['-m','streamlit','run','fintel_v6/dashboard.py','--server.address','127.0.0.1','--server.port',os.getenv('STREAMLIT_PORT','8501'),'--server.headless','true']
     processes={}; retries={}; audit=threading.Thread(target=loop,args=(stop,),daemon=True); audit.start()
+    summary=threading.Thread(target=monitor,args=(stop,run),daemon=True); summary.start()
     def launch(name):
         kw={}
         if os.name=='nt': kw['creationflags']=subprocess.CREATE_NEW_PROCESS_GROUP
@@ -76,10 +78,12 @@ def supervise():
                     try: os.killpg(p.pid,signal.SIGKILL)
                     except ProcessLookupError: pass
                 p.wait()
+        summary.join(timeout=5)
         audit.join(timeout=5)
         try:
             while drain(): pass
             execute('UPDATE pipeline_runs SET completed_at=now(),status=%s WHERE run_id=%s',('FAILED' if failed else 'STOPPED',run))
+            emit(run)
         except Exception: LOG.exception('Final audit sync failed; spool retained')
     if failed: raise SystemExit(1)
 
