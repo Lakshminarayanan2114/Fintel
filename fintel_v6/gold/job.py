@@ -63,8 +63,13 @@ def check_join_state(stock_schema,news_schema):
 
 def start(s):
     trigger=os.getenv('GOLD_TRIGGER_SECONDS','5')+' seconds'
-    stock=market_windows(s.readStream.format('delta').load(str(DATA/'silver'/'stock')))
-    news=news_windows(s.readStream.format('delta').load(str(DATA/'silver'/'news')))
+    def source(kind):
+        reader=s.readStream.format('delta')
+        cap=os.getenv('GOLD_'+kind.upper()+'_MAX_FILES')
+        if cap: reader=reader.option('maxFilesPerTrigger',str(max(1,int(cap))))
+        return reader.load(str(DATA/'silver'/kind))
+    stock=market_windows(source('stock'))
+    news=news_windows(source('news'))
     sp=DATA/'gold'/'stock'; np=DATA/'gold'/'news'; jp=DATA/'gold'/'joined'
     ensure(s,sp,stock.schema); ensure(s,np,news.schema)
     result=[delta_sink(stock,'gold_stock',sp,trigger),delta_sink(news,'gold_news',np,trigger)]
