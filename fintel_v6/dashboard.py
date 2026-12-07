@@ -267,7 +267,9 @@ def analytics(hours, follow=True, event_mode='Published'):
         ) q ORDER BY event_time""",(symbol,)))
     # Keep Gold and recent Silver-derived prices separate. No invented samples.
     def clean_series(df):
-        return df.dropna(subset=['event_time','price']).drop_duplicates('event_time',keep='last').sort_values('event_time') if not df.empty else df
+        if df.empty: return df
+        df=df.dropna(subset=['event_time','price'])
+        return df[(df.event_time>=cutoff)&(df.event_time<=anchor)].drop_duplicates('event_time',keep='last').sort_values('event_time')
     stock=clean_series(stock)
     live=clean_series(live)
     samples=clean_series(samples)
@@ -330,7 +332,7 @@ def analytics(hours, follow=True, event_mode='Published'):
         title='News',fixedrange=True,anchor='x'),legend=dict(orientation='h',y=1.12,x=0),
         dragmode=False if follow else 'pan',uirevision=revision)
     if follow:
-        fig.update_xaxes(range=[pd.Timestamp(cutoff).tz_localize(None),pd.Timestamp(anchor).tz_localize(None)],fixedrange=True)
+        fig.update_xaxes(range=[pd.Timestamp(cutoff).tz_convert(IST).tz_localize(None),pd.Timestamp(anchor).tz_convert(IST).tz_localize(None)],fixedrange=True)
     else:
         fig.update_xaxes(autorange=True,uirevision=revision)
     if not series.empty:
@@ -352,7 +354,7 @@ def analytics(hours, follow=True, event_mode='Published'):
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
             if not series.empty or visible_news: st.plotly_chart(chart_style(fig,390,revision),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset'})
             else: html(waiting('Waiting for recent processed stock observations. Turn off Follow latest to inspect retained history.'))
-            st.caption('Gold: 5m / 1m slide / 10m watermark · Recent processed prices are provisional')
+            st.caption('Gold: 5m / 1m slide / 10m watermark · Dashed teal = provisional · News rail uses '+event_mode.lower()+' time')
             if not series.empty:
                 st.caption('Latest observation: '+fmt(series.event_time.max()))
             st.caption(f'{len(visible_news)} news events · '+str(sum(r['marker_price'] is not None for r in articles))+' publication-time price matches. Dotted gaps contain no measured prices.')
@@ -364,7 +366,7 @@ def analytics(hours, follow=True, event_mode='Published'):
                 st.caption('News provider: '+str(provider[0]['status'])+' · '+str(provider[0]['detail']))
             else:
                 st.caption('News request pending')
-    search_mark('price_chart',not series.empty or not provisional_series.empty)
+    search_mark('price_chart',not series.empty and (now()-series.event_time.max()).total_seconds()<=30)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
     html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','Finalized Gold window (IST)','Published (IST)'],
