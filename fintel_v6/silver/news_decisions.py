@@ -29,7 +29,13 @@ def validate(event, aliases):
     if not all(row.get(key) for key in ('article_id', 'symbol', 'headline', 'url')):
         raise ValueError('missing article fields')
     if event.get('delivery_variant') != 'publisher_verified':
-        if not flag('V6_RSS_DIRECT') or event.get('delivery_variant') != 'rss_reported':
+        # Previously retained raw RSS deliveries may predate the direct mode.
+        # Revalidate the original source, relevance and chronology; never promote
+        # arbitrary pending publisher events or fabricate evidence.
+        retained_rss=(flag('V6_RSS_REVALIDATE_RAW') and not event.get('delivery_variant')
+                      and event.get('rss_query') and event.get('publisher_url')
+                      and event.get('published_at'))
+        if not flag('V6_RSS_DIRECT') or (event.get('delivery_variant') != 'rss_reported' and not retained_rss):
             return dict(row, fetched_at=discovered, outcome='PENDING_VERIFICATION')
         if not discovery_status(event, aliases) or not host(event.get('publisher_url','')):
             raise ValueError('RSS company/source evidence required')
