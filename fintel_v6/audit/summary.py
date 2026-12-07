@@ -15,13 +15,13 @@ STAGES = (
     'bronze_stock','bronze_news','silver_stock','silver_stock_arrow',
     'silver_stock_rejected','silver_news','silver_news_trigger','priority_news',
     'gold_stock','gold_news','gold_join','serving_stock','serving_news',
-    'serving_gold_stock','serving_gold_join','dynamic_search',
+    'serving_gold_stock','serving_gold_join','serving_stock_recent','dynamic_search',
 )
 # Producer audit durations are reporting intervals, not per-event latency.
 THRESHOLDS = {'silver_stock':2.,'silver_news_trigger':2.,
     'gold_stock':5.,'gold_news':5.,'gold_join':5.,
     'bronze_stock':2.,'bronze_news':2.,'serving_stock':2.,'serving_news':2.,
-    'serving_gold_stock':2.,'serving_gold_join':2.,'dynamic_search':10.}
+    'serving_gold_stock':2.,'serving_gold_join':2.,'serving_stock_recent':2.,'dynamic_search':10.}
 LOG_DIR=Path(os.getenv('FINTEL_LOG_DIR',str(Path.home()/'fintel-logs')))
 def logger(name):
     log=logging.getLogger('fintel.refined.'+name)
@@ -88,7 +88,8 @@ def current_run():
     return rows[0] if rows else None
 
 def snapshot(run_id=None):
-    run=current_run() if run_id is None else {'run_id':run_id}
+    rows=query('SELECT run_id,status,started_at,completed_at FROM pipeline_runs WHERE run_id=%s',(run_id,)) if run_id else []
+    run=(rows[0] if rows else {'run_id':run_id}) if run_id else current_run()
     if not run:return {'status':'NO RUN'}
     rid=run['run_id']
     fresh=query("""SELECT count(*) AS symbols,max(event_time) AS latest_observation,
