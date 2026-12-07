@@ -135,6 +135,50 @@ def run_source(kind, source, stop):
             return len(eligible)
         result=serving.commit_batch(qid,version,write)
         record(name,qid,version,started,timer,status='SUCCESS' if result is not None else 'REPLAY_COMMITTED',
-               input_count=len(rows),output_count=result,writer='python-delta')
+               input_count=len(rows),output_count=result,writer='python-delta',
+               **({'outcome_counts':dict(__import__('collections').Counter(r.get('outcome') for r in rows))} if kind=='news' else {}))
         version+=1
         persist()
+
+
+def run_recent_quotes(source, stop):
+    """Independent, idempotent recent-price projection from committed Silver.
+    Never advance or skip the authoritative additive bar-serving cursor.
+    Only help when that cursor is behind; historical processing continues.
+    """
+    from ..common.db import connect
+    while not (source/'_delta_log').exists():
+        if stop.wait(.5): return
+    table=DeltaTable(str(source))
+    main_state=DATA/'checkpoints'/'serving_stock_python'/'state.json'
+    last=-1
+    while not stop.wait(1):
+        try:
+            table.update_incremental()
+            head=table.version()
+            if head<=last: continue
+            state=json.loads(main_state.read_text()) if main_state.exists() else {}
+            if state.get('next_version',0)>=head-1:
+                last=head
+                continue
+            started,perf=now(),time.perf_counter()
+            # Only recent commits, not a second replay of all historic bars.
+            rows=[]
+            for v in range(max(last+1,head-3,0),head+1):
+                if (source/'_delta_log'/f'{v:020d}.json').exists():
+                    rows.extend(normalized(r) for r in read_commit(source,v))
+            with connect() as c:
+                selected=set(serving.leased_symbols(c))
+                quotes,samples=serving.quote_rows_from_records(rows,selected,started-timedelta(minutes=8))
+                if quotes:
+                    with c.cursor() as cur:
+                        serving.write_latest(cur,quotes)
+                        serving.write_samples(cur,samples)
+            last=head
+            if quotes:
+                record('serving_stock_recent','recent-silver-'+table.metadata().id,head,started,perf,
+                    input_count=len(rows),output_count=len(quotes),
+                    newest_price_age_ms=(now()-max(r[2] for r in quotes)).total_seconds()*1000)
+        except Exception:
+            LOG.exception('Recent Silver price projection retry; main serving cursor unchanged')
+            stop.wait(2)
