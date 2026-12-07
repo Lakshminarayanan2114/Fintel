@@ -7,11 +7,17 @@
     }
   },
   "forwardPorts": [
-    8501
+    8502,
+    8503
   ],
   "portsAttributes": {
-    "8501": {
-      "label": "FinTel V6 dashboard",
+    "8502": {
+      "label": "FinTel simulation",
+      "onAutoForward": "notify",
+      "visibility": "private"
+    },
+    "8503": {
+      "label": "FinTel live",
       "onAutoForward": "notify",
       "visibility": "private"
     }
