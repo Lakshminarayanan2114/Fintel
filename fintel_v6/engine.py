@@ -77,6 +77,8 @@ def main():
             for kind,path in (('stock',DATA/'silver'/'stock'),('news',DATA/'silver'/'news'),
                               ('gold_stock',DATA/'gold'/'stock'),('gold_join',DATA/'gold'/'joined')):
                 worker(projection.run_source,kind,path)
+            if flag('V6_RECENT_SILVER_QUOTES'):
+                worker(projection.run_recent_quotes,DATA/'silver'/'stock')
         LOG.info('=========== ALL %d STREAMING QUERIES STARTED ===========',len(queries))
         if flag('V6_START_PRODUCERS_AFTER_ENGINE') and os.getenv('FINTEL_RUN_ID'):
             from .bronze.incremental import atomic_json
