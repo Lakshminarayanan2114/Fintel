@@ -81,3 +81,7 @@ CREATE TABLE IF NOT EXISTS news_exact_keys(
     symbol text NOT NULL, key text NOT NULL, content_hash text NOT NULL,
     PRIMARY KEY(symbol,key)
 );
+
+-- Bounded dashboard Gold summaries use the global newest window.
+CREATE INDEX IF NOT EXISTS gold_stock_latest_window ON gold_stock(window_end DESC);
+CREATE INDEX IF NOT EXISTS gold_join_latest_window ON gold_join(window_end DESC);
