@@ -190,8 +190,8 @@ def market():
       LEFT JOIN LATERAL(SELECT 100*(close/nullif(open,0)-1) AS win_pct FROM gold_stock
         WHERE symbol=a.symbol ORDER BY window_end DESC LIMIT 1)g ON true
       LEFT JOIN LATERAL(SELECT sentiment,score FROM classified_news WHERE symbol=a.symbol
-        AND silver_projected_at IS NOT NULL AND published_at>=now()-(%s*interval '1 hour')
-        ORDER BY published_at DESC LIMIT 1)n ON true ORDER BY a.symbol""",(recent_limit(now()),))
+        AND silver_projected_at IS NOT NULL AND (published_at>=now()-(%s*interval '1 hour') OR available_at>=now()-interval '24 hours')
+        ORDER BY greatest(published_at,available_at) DESC LIMIT 1)n ON true ORDER BY a.symbol""",(recent_limit(now()),))
     news=latest_news()
     overview=gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score','Observation age'],
         [[cell(r['symbol']),num(r['price'],'price'),
@@ -230,7 +230,7 @@ def analytics(hours, follow=True, event_mode='Published'):
        '<div class="cap">Window end: '+fmt(latest['window_end'])+' · Latest processed price: '+number(latest['price'],'price')+' · Observation: '+fmt(latest['event_time'])+' · Price projection: '+fmt(latest['processed_at'])+' · '+h(freshness(latest['event_time']))+'</div>')
     # Query only the selected range. A stale observation remains visibly stale.
     anchor=now()
-    if latest['event_time'] and (anchor-latest['event_time']).total_seconds()>30:
+    if not follow and latest['event_time'] and (anchor-latest['event_time']).total_seconds()>30:
         anchor=latest['event_time']
     cutoff=anchor-pd.Timedelta(hours=hours)
     stock=frame(cached("""SELECT window_end AS event_time,close AS price FROM gold_stock
@@ -351,7 +351,7 @@ def analytics(hours, follow=True, event_mode='Published'):
             st.markdown('**'+symbol+' · Stock price and news events**')
             fig.update_yaxes(title='Price (₹)');fig.update_xaxes(title='Time (IST)')
             if not series.empty or visible_news: st.plotly_chart(chart_style(fig,390,revision),width='stretch',key='price-news',config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset'})
-            else: st.caption('Waiting for processed stock observations.')
+            else: html(waiting('Waiting for recent processed stock observations. Turn off Follow latest to inspect retained history.'))
             st.caption('Gold: 5m / 1m slide / 10m watermark · Recent processed prices are provisional')
             if not series.empty:
                 st.caption('Latest observation: '+fmt(series.event_time.max()))
@@ -375,8 +375,11 @@ def analytics(hours, follow=True, event_mode='Published'):
         '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
         ' · Processed ticks: '+h(provisional['ticks'])+' · Return: '+number(provisional['return_pct'],'pct')+
         ' · Mean sentiment: '+number(provisional['mean_sentiment'],'score')+'</div>')
-    html(stock_gold_table(stock_gold_rows(symbol))+gold_table(gold_rows(symbol)))
+    html(stock_gold_table(stock_gold_rows(symbol))+gold_table(gold_rows(symbol))+(waiting('No finalized matching Gold news window yet. Provisional values above are not finalized.') if not gold_rows(symbol) else ''))
     search_report()
+@st.cache_data(ttl=10,show_spinner=False,max_entries=8)
+def cached_summary(rid): return summarize(rid)
+
 def audit():
     totals=cached("""SELECT (SELECT count(DISTINCT symbol) FROM latest_market) AS tickers,
         (SELECT count(DISTINCT article_id) FROM classified_news WHERE silver_projected_at IS NOT NULL) AS articles,
@@ -392,7 +395,7 @@ def audit():
         round((max(duration_ms)/1000)::numeric,3) AS max_s,
         count(*) FILTER(WHERE input_count>0 AND duration_ms>=2000) AS over2
         FROM batch_audit WHERE run_id=%s GROUP BY stage ORDER BY stage""",(rid,))
-    all_stats=summarize(rid) if rid else []
+    all_stats=cached_summary(rid) if rid else []
     by_stage={r['stage']:r for r in stages}
     gold_summary=[]
     for stage in ('gold_stock','gold_news','gold_join'):
@@ -443,7 +446,7 @@ if page=='Analytics':
     with right:
         choice=st.segmented_control('Range',['15M','30M','1H','1D','1W'],default='30M')
         follow=st.toggle('Follow latest · fixed axes',value=True)
-        event_mode=st.radio('News event time',['Published','Silver projected'],horizontal=True)
+        event_mode=st.radio('News event time',['Published','Silver projected'],index=1,horizontal=True)
     if symbol:
         @st.fragment(run_every=interval)
         def analytics_panel():
