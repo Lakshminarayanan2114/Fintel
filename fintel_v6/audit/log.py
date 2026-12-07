@@ -11,11 +11,11 @@ def db():
     c.execute('PRAGMA journal_mode=WAL')
     c.execute('CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,payload TEXT NOT NULL)')
     return c
-def record(stage,query_id,batch_id,start,started_perf,status='SUCCESS',input_count=None,output_count=None,**details):
-    elapsed=(time.perf_counter()-started_perf)*1000
+def record(stage,query_id,batch_id,start,started_perf,status='SUCCESS',input_count=None,output_count=None,completion_time=None,duration_override_ms=None,**details):
+    elapsed=(time.perf_counter()-started_perf)*1000 if duration_override_ms is None else duration_override_ms
     attempt=uuid.uuid4().hex
     payload=dict(run_id=RUN,query_id=str(query_id),batch_id=int(batch_id),attempt_id=attempt,stage=stage,status=status,
-        started_at=start.isoformat(),completed_at=now().isoformat(),duration_ms=elapsed,input_count=input_count,output_count=output_count,
+        started_at=start.isoformat(),completed_at=(completion_time or now()).isoformat(),duration_ms=elapsed,input_count=input_count,output_count=output_count,
         exact_duplicates=details.pop('exact_duplicates',None),semantic_duplicates=details.pop('semantic_duplicates',None),
         rejected_count=details.pop('rejected_count',None),late_records=details.pop('late_records',None),
         watermark_dropped=details.pop('watermark_dropped',None),details=details)
@@ -35,6 +35,12 @@ def drain():
     with connect() as c:
         with c.cursor() as cur:
             cur.executemany('INSERT INTO batch_audit ('+','.join(cols)+') VALUES ('+','.join(['%s']*len(cols))+') ON CONFLICT DO NOTHING',values)
+    # File output is downstream of durable SQL audit; an unavailable log file cannot block processing.
+    try:
+        from .summary import write_batch
+        for _,raw in rows: write_batch(json.loads(raw))
+    except Exception:
+        LOG.exception('Separate performance log unavailable; SQL audit retained')
     with db() as c:
         c.executemany('DELETE FROM pending WHERE id=?',[(r[0],) for r in rows])
     return len(rows)
