@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+from collections import Counter
 import threading
 import time
 from collections import defaultdict
@@ -29,7 +30,7 @@ SCHEMA=T.StructType(
 
 
 def validated(events):
-    symbols = list({event.get('symbol') for event, _ in events if event.get('symbol') and event.get('delivery_variant') in ('publisher_verified','rss_reported')})
+    symbols = list({event.get('symbol') for event, _ in events if event.get('symbol') and (event.get('delivery_variant') in ('publisher_verified','rss_reported') or (flag('V6_RSS_DIRECT') and flag('V6_RSS_REVALIDATE_RAW') and event.get('rss_query') and event.get('publisher_url') and event.get('published_at')))})
     aliases = {row['symbol']: row['aliases'] for row in query(
         'SELECT symbol,aliases FROM securities WHERE listed AND symbol=ANY(%s)', (symbols,))} if symbols else {}
     groups = defaultdict(list)
@@ -174,6 +175,9 @@ def prepare(s, stop=None):
                              bronze_to_silver_records=len(ages)) if ages else {}
             record('silver_news', qid, bid, started, perf, input_count=len(events), output_count=len(result),
                    canonical=sum(r['outcome'] == 'CANONICAL' for r in result),
+                   outcome_counts=dict(Counter(r['outcome'] for r in result)),
+                   rejection_reasons=dict(Counter(r.get('reason','unknown') for r in result if r['outcome']=='REJECTED')),
+                   historical_canonical=sum(r['outcome']=='CANONICAL' and bool(r.get('historical')) for r in result),
                    exact_duplicates=sum(r['outcome'] == 'EXACT_DUPLICATE' for r in result),
                    semantic_duplicates=sum(r['outcome'] == 'SEMANTIC_DUPLICATE' for r in result),
                    rejected_count=sum(r['outcome'] == 'REJECTED' for r in result),
